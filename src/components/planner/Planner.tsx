@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Check, ClipboardList, Link2, RotateCcw } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { Check, ChevronDown, ClipboardList, Download, Link2, Plus, RotateCcw, Trash2, Upload } from "lucide-react";
 import {
+  BIGGER_RUNTIME_WEEKS,
   KILL_RUNTIME_WEEKS,
   MAX_REALISTIC_LIFT,
-  POWER,
   SLOW_RUNTIME_WEEKS,
   analyse,
   type Verdict,
@@ -13,17 +13,31 @@ import {
   CURRENCY_SYMBOL,
   DEFAULT_INPUTS,
   LIMITS,
+  POWERS,
   PRESETS,
-  buildSummary,
+  VARIANT_COUNTS,
+  assumptions,
+  buildBrief,
   formatDays,
   formatMoney,
+  formatMultiple,
   formatNumber,
   formatPercent,
+  formatRoiPercent,
   formatWeeks,
+  leverAdvice,
   toQueryString,
   verdictSentence,
   type PlannerInputs,
 } from "@/lib/planner";
+import {
+  MAX_SCENARIOS,
+  STORAGE_KEY,
+  addScenario,
+  parseStored,
+  rankScenarios,
+  type SavedScenario,
+} from "@/lib/comparison";
 import { Segmented, SliderField } from "./fields";
 
 const VERDICT_KEY: Record<Verdict, "run" | "bigger" | "kill"> = {
@@ -32,14 +46,15 @@ const VERDICT_KEY: Record<Verdict, "run" | "bigger" | "kill"> = {
   "KILL IT": "kill",
 };
 
-const ASSUMPTIONS = [
-  ["50/50 split", "All weekly traffic enters the test, half to each of two variants. More variants or a partial rollout means a longer run."],
-  ["Two-sided test", "It checks for a change in either direction, so a variant that hurts conversion gets caught too."],
-  ["80% power", "Even if the lift is real, 1 test in 5 will miss it."],
-  ["No peeking correction", "The sample size only holds if you wait for the full sample. Stopping early on a good day inflates false wins."],
-  ["Stable traffic and conversion", "No seasonality, campaigns or novelty effects are modelled. Real weeks are lumpier."],
-  ["Constant revenue per conversion", "Every extra conversion is assumed to be worth the same as today's average."],
-] as const;
+/** Saved scenarios show their own verdict colour, whatever the live verdict is. */
+const VERDICT_CHIP: Record<Verdict, string> = {
+  "RUN IT": "border-run text-run",
+  "GO BIGGER": "border-bigger text-bigger",
+  "KILL IT": "border-kill text-kill",
+};
+
+const BUTTON =
+  "inline-flex h-11 items-center gap-2 border border-input px-4 font-mono text-xs uppercase tracking-widest transition-colors hover:border-signal hover:text-signal focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-signal disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:border-input disabled:hover:text-foreground";
 
 async function copyText(text: string): Promise<boolean> {
   try {
@@ -59,51 +74,160 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
+function downloadBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30_000);
+}
+
+/** Phones get the share sheet (so the file can be saved), everything else a plain download. */
+async function deliverFile(blob: Blob, filename: string) {
+  const file = new File([blob], filename, { type: blob.type });
+  const touch = window.matchMedia("(pointer: coarse)").matches;
+  if (touch && typeof navigator.canShare === "function" && navigator.canShare({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file], title: filename });
+      return;
+    } catch (e) {
+      if (e instanceof DOMException && e.name === "AbortError") return;
+    }
+  }
+  downloadBlob(blob, filename);
+}
+
 function shareLink(inputs: PlannerInputs): string {
   return `${window.location.origin}${window.location.pathname}?${toQueryString(inputs)}`;
 }
 
-function CopyButton({ label, icon, getText }: { label: string; icon: ReactNode; getText: () => string }) {
-  const [copied, setCopied] = useState(false);
+/** Button that confirms its action for two seconds. `run` returns false when nothing happened. */
+function ActionButton({
+  label,
+  doneLabel,
+  icon,
+  run,
+  disabled,
+}: {
+  label: string;
+  doneLabel: string;
+  icon: ReactNode;
+  run: () => boolean | Promise<boolean>;
+  disabled?: boolean;
+}) {
+  const [done, setDone] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => void (timer.current && clearTimeout(timer.current)), []);
   return (
     <button
       type="button"
+      disabled={disabled}
       onClick={async () => {
-        if (!(await copyText(getText()))) return;
-        setCopied(true);
+        if (!(await run())) return;
+        setDone(true);
         if (timer.current) clearTimeout(timer.current);
-        timer.current = setTimeout(() => setCopied(false), 2000);
+        timer.current = setTimeout(() => setDone(false), 2000);
       }}
-      className="inline-flex h-11 items-center gap-2 border border-input px-4 font-mono text-xs uppercase tracking-widest transition-colors hover:border-signal hover:text-signal focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-signal"
+      className={BUTTON}
     >
-      {copied ? <Check className="size-4 text-signal" aria-hidden /> : icon}
-      <span aria-live="polite">{copied ? "Copied" : label}</span>
+      {done ? <Check className="size-4 text-signal" aria-hidden /> : icon}
+      <span aria-live="polite">{done ? doneLabel : label}</span>
     </button>
   );
 }
 
-function SectionHeading({ index, title, note }: { index: string; title: string; note?: string }) {
+function SectionHeading({ id, index, title, note }: { id: string; index: string; title: string; note?: string }) {
   return (
     <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 border-t-2 border-foreground pt-3">
       <span className="font-mono text-xs text-signal">{index}</span>
-      <h2 className="font-display text-2xl uppercase tracking-wide">{title}</h2>
+      <h2 id={id} className="font-display text-2xl uppercase tracking-wide">
+        {title}
+      </h2>
       {note ? <p className="font-mono text-xs text-muted-foreground sm:ml-auto">{note}</p> : null}
     </div>
   );
 }
 
-function Stat({ label, value, note, emphasis }: { label: string; value: string; note: string; emphasis?: boolean }) {
+/** Always open on desktop, a show/hide section on phones. */
+function CollapsibleSection({
+  id,
+  index,
+  title,
+  note,
+  open,
+  onToggle,
+  children,
+}: {
+  id: string;
+  index: string;
+  title: string;
+  note: string;
+  open: boolean;
+  onToggle: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <section aria-labelledby={id}>
+      <div className="flex items-baseline gap-x-4 border-t-2 border-foreground pt-3">
+        <span className="font-mono text-xs text-signal">{index}</span>
+        <h2 id={id} className="min-w-0 font-display text-2xl uppercase tracking-wide">
+          {title}
+        </h2>
+        <p className="ml-auto hidden font-mono text-xs text-muted-foreground lg:block">{note}</p>
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls={`${id}-panel`}
+          onClick={onToggle}
+          className="ml-auto inline-flex h-9 shrink-0 items-center gap-1 self-center font-mono text-xs uppercase tracking-widest text-muted-foreground hover:text-signal focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-signal lg:hidden"
+        >
+          {open ? "Hide" : "Show"}
+          <ChevronDown className={`size-4 transition-transform ${open ? "rotate-180" : ""}`} aria-hidden />
+        </button>
+      </div>
+      <div id={`${id}-panel`} className={open ? "" : "hidden lg:block"}>
+        {children}
+      </div>
+    </section>
+  );
+}
+
+function Stat({
+  label,
+  value,
+  note,
+  emphasis,
+  size = "lg",
+}: {
+  label: string;
+  value: string;
+  note: string;
+  emphasis?: boolean;
+  size?: "lg" | "md";
+}) {
   return (
     <div className="min-w-0 border-b border-border py-5">
       <dt className="font-mono text-[0.7rem] uppercase tracking-widest text-muted-foreground">{label}</dt>
       <dd
-        className={`mt-1 break-words font-display text-[2.6rem] leading-none tabular-nums sm:text-6xl ${emphasis ? "text-signal" : ""}`}
+        className={`mt-1 break-words font-display leading-none tabular-nums ${
+          size === "lg" ? "text-[clamp(1.9rem,8.5vw,2.6rem)] sm:text-6xl" : "text-[clamp(1.8rem,8vw,2.25rem)] sm:text-5xl"
+        } ${emphasis ? "text-signal" : ""}`}
       >
         {value}
       </dd>
       <dd className="mt-2 font-mono text-xs leading-relaxed text-muted-foreground">{note}</dd>
+    </div>
+  );
+}
+
+function ChoiceRow({ children, hint }: { children: ReactNode; hint: ReactNode }) {
+  return (
+    <div className="border-t border-border py-5">
+      {children}
+      <p className="mt-2 text-sm text-muted-foreground">{hint}</p>
     </div>
   );
 }
@@ -117,11 +241,15 @@ interface PlannerProps {
 export function Planner({ initial, onInputsChange }: PlannerProps) {
   const [inputs, setInputs] = useState<PlannerInputs>(initial);
   const analysis = useMemo(() => analyse(inputs), [inputs]);
+  const lever = useMemo(() => leverAdvice(inputs, analysis), [inputs, analysis]);
   const money = (n: number) => formatMoney(n, inputs.currency);
   const symbol = CURRENCY_SYMBOL[inputs.currency];
   const sentence = verdictSentence(inputs, analysis);
   const verdictKey = VERDICT_KEY[analysis.verdict];
+  const horizon = formatWeeks(inputs.horizon);
+  const entering = (inputs.visitors * inputs.allocation) / 100;
 
+  /* URL follows the form */
   const firstRun = useRef(true);
   useEffect(() => {
     if (firstRun.current) {
@@ -132,6 +260,42 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
     return () => clearTimeout(t);
   }, [inputs, onInputsChange]);
 
+  /* Compact verdict bar appears once the stamp scrolls out of view */
+  const stampRef = useRef<HTMLParagraphElement | null>(null);
+  const [stampVisible, setStampVisible] = useState(true);
+  useEffect(() => {
+    const node = stampRef.current;
+    if (!node || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(([entry]) => setStampVisible(entry?.isIntersecting ?? true));
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [analysis.verdict]);
+
+  /* Comparison, kept in this browser only */
+  const [scenarios, setScenarios] = useState<SavedScenario[]>([]);
+  const [stored, setStored] = useState(false);
+  const [compareOpen, setCompareOpen] = useState(false);
+  const [assumptionsOpen, setAssumptionsOpen] = useState(false);
+  const nameId = useId();
+  useEffect(() => {
+    try {
+      setScenarios(parseStored(window.localStorage.getItem(STORAGE_KEY)));
+    } catch {
+      /* storage blocked: comparison works for this visit only */
+    }
+    setStored(true);
+  }, []);
+  useEffect(() => {
+    if (!stored) return;
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(scenarios));
+    } catch {
+      /* storage blocked */
+    }
+  }, [scenarios, stored]);
+  const ranked = useMemo(() => rankScenarios(scenarios), [scenarios]);
+  const full = scenarios.length >= MAX_SCENARIOS;
+
   const set = <K extends keyof PlannerInputs>(key: K, value: PlannerInputs[K]) =>
     setInputs((prev) => ({ ...prev, [key]: value }));
 
@@ -140,16 +304,40 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
   );
   const maxWeeklyRevenue = Math.max(...analysis.sensitivity.map((r) => r.weeklyRevenue));
   const headroom = inputs.lift / analysis.breakEvenLift;
+  const brief = () => buildBrief(inputs, analysis, shareLink(inputs));
 
   return (
     <div
       data-verdict={verdictKey}
-      className="min-h-screen bg-background pb-24 text-foreground lg:pb-0"
+      className="min-h-screen bg-background text-foreground"
       style={{
         backgroundImage:
           "radial-gradient(70rem 34rem at 85% -12rem, color-mix(in oklab, var(--signal) 13%, transparent), transparent 70%)",
       }}
     >
+      {/* Compact verdict, pinned to the top so nothing at the bottom of the screen can cover it */}
+      <a
+        href="#verdict"
+        aria-hidden
+        tabIndex={-1}
+        data-testid="verdict-bar"
+        className={`fixed inset-x-0 top-0 z-30 border-b-2 border-signal bg-background/95 backdrop-blur-sm transition-transform duration-200 ${
+          stampVisible ? "-translate-y-full" : "translate-y-0"
+        }`}
+      >
+        <span className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-5 py-2.5 sm:px-8">
+          <span className="shrink-0 font-display text-2xl uppercase leading-none text-signal sm:text-3xl">
+            {analysis.verdict}
+          </span>
+          <span className="min-w-0 text-right font-mono text-xs leading-tight text-muted-foreground">
+            {formatDays(analysis.runtimeDays)} to run
+            <span className="block sm:inline">
+              <span className="hidden sm:inline"> - </span>net {money(analysis.netRevenueOverHorizon)}
+            </span>
+          </span>
+        </span>
+      </a>
+
       <div className="mx-auto max-w-7xl px-5 sm:px-8">
         <header className="pt-6 sm:pt-8">
           <div className="flex items-center justify-between gap-4 border-b border-border pb-4 font-mono text-[0.7rem] uppercase tracking-widest text-muted-foreground">
@@ -162,134 +350,23 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
           <p className="mt-6 max-w-2xl text-xl leading-snug text-muted-foreground sm:text-2xl">
             Should you run this experiment - or kill it before it eats your budget?
           </p>
+          <p className="mt-4 font-mono text-xs uppercase tracking-widest text-muted-foreground">
+            by{" "}
+            <a
+              href="https://robspitz.com"
+              target="_blank"
+              rel="noopener"
+              className="text-foreground underline decoration-signal decoration-2 underline-offset-4 hover:text-signal focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-signal"
+            >
+              Rob Spitz
+            </a>
+          </p>
         </header>
 
-        <main className="mt-12 grid gap-x-14 gap-y-12 pb-20 lg:mt-16 lg:grid-cols-12">
-          {/* ---------- Inputs ---------- */}
-          <section aria-labelledby="inputs-heading" className="lg:col-span-5">
-            <div className="lg:sticky lg:top-6">
-              <div className="flex items-baseline justify-between gap-4 border-t-2 border-foreground pt-3">
-                <h2 id="inputs-heading" className="font-display text-2xl uppercase tracking-wide">
-                  Your experiment
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => setInputs((prev) => ({ ...DEFAULT_INPUTS, currency: prev.currency }))}
-                  className="inline-flex items-center gap-1.5 font-mono text-xs uppercase tracking-widest text-muted-foreground hover:text-signal focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-signal"
-                >
-                  <RotateCcw className="size-3.5" aria-hidden />
-                  Reset
-                </button>
-              </div>
-
-              <div role="group" aria-label="Presets" className="mt-4 flex flex-wrap gap-2 pb-5">
-                {PRESETS.map((preset) => {
-                  const active = activePreset === preset;
-                  return (
-                    <button
-                      key={preset.name}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => setInputs((prev) => ({ ...preset.inputs, currency: prev.currency }))}
-                      className={`h-10 border px-3.5 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-signal ${
-                        active
-                          ? "border-signal bg-signal text-signal-foreground"
-                          : "border-input hover:border-signal hover:text-signal"
-                      }`}
-                    >
-                      {preset.name}
-                    </button>
-                  );
-                })}
-              </div>
-
-              <SliderField
-                label="Weekly visitors to the page being tested"
-                hint="Only people who actually see the change."
-                value={inputs.visitors}
-                limit={LIMITS.visitors}
-                scale="log"
-                valueText={`${formatNumber(inputs.visitors)} visitors per week`}
-                onChange={(v) => set("visitors", v)}
-              />
-              <SliderField
-                label="Baseline conversion rate"
-                hint="What the page converts at today."
-                value={inputs.baseline}
-                limit={LIMITS.baseline}
-                step={0.1}
-                suffix="%"
-                valueText={formatPercent(inputs.baseline)}
-                onChange={(v) => set("baseline", v)}
-              />
-              <SliderField
-                label="Expected relative lift"
-                hint={`Relative, not points: ${formatPercent(inputs.baseline)} becomes ${formatPercent(inputs.baseline * (1 + inputs.lift / 100))}.`}
-                value={inputs.lift}
-                limit={LIMITS.lift}
-                step={0.5}
-                suffix="%"
-                valueText={formatPercent(inputs.lift)}
-                onChange={(v) => set("lift", v)}
-              />
-              <SliderField
-                label="Revenue or LTV per conversion"
-                hint="What one extra conversion is worth to you."
-                value={inputs.value}
-                limit={LIMITS.value}
-                scale="log"
-                prefix={symbol}
-                valueText={money(inputs.value)}
-                onChange={(v) => set("value", v)}
-                aside={
-                  <Segmented
-                    legend="Currency"
-                    hideLegend
-                    options={CURRENCIES.map((c) => ({ value: c, label: c }))}
-                    value={inputs.currency}
-                    onChange={(c) => set("currency", c)}
-                  />
-                }
-              />
-              <SliderField
-                label="Experiment cost to build and run"
-                hint="Design, build, tooling and the hours nobody counts."
-                value={inputs.cost}
-                limit={LIMITS.cost}
-                scale="log"
-                prefix={symbol}
-                valueText={money(inputs.cost)}
-                onChange={(v) => set("cost", v)}
-              />
-              <SliderField
-                label="Payback horizon"
-                hint="How long the win gets to earn its cost back."
-                value={inputs.horizon}
-                limit={LIMITS.horizon}
-                suffix="wks"
-                valueText={formatWeeks(inputs.horizon)}
-                onChange={(v) => set("horizon", v)}
-              />
-              <div className="flex flex-wrap items-end justify-between gap-4 border-y border-border py-5">
-                <Segmented
-                  legend="Confidence level"
-                  options={[
-                    { value: 90, label: "90%" },
-                    { value: 95, label: "95%" },
-                  ]}
-                  value={inputs.confidence}
-                  onChange={(c) => set("confidence", c)}
-                />
-                <p className="font-mono text-xs text-muted-foreground">
-                  Power fixed at {POWER * 100}% <span className="text-signal">(assumption)</span>
-                </p>
-              </div>
-            </div>
-          </section>
-
-          {/* ---------- Outputs ---------- */}
-          <div className="@container space-y-14 lg:col-span-7">
-            <section id="verdict" aria-labelledby="verdict-heading" className="scroll-mt-6">
+        <main className="mt-10 grid gap-x-14 gap-y-12 pb-16 lg:mt-14 lg:grid-cols-12 lg:grid-rows-[auto_1fr]">
+          {/* ---------- Verdict and money: first on phones, top right on desktop ---------- */}
+          <div className="@container min-w-0 space-y-12 lg:col-span-7 lg:col-start-6 lg:row-start-1">
+            <section id="verdict" aria-labelledby="verdict-heading" className="scroll-mt-20">
               <h2 id="verdict-heading" className="font-mono text-[0.7rem] uppercase tracking-widest text-muted-foreground">
                 The verdict
               </h2>
@@ -297,36 +374,286 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
                 <div className="mt-5 flex justify-start pl-1">
                   <p
                     key={analysis.verdict}
+                    ref={stampRef}
                     data-testid="verdict"
                     className="-rotate-2 whitespace-nowrap border-[5px] border-signal px-[0.22em] pb-[0.06em] pt-[0.1em] font-display text-[clamp(3rem,18cqw,9.5rem)] uppercase leading-none text-signal outline-2 outline-offset-[5px] outline-signal motion-safe:animate-stamp"
                   >
                     {analysis.verdict}
                   </p>
                 </div>
-                <p className="mt-9 max-w-2xl text-xl leading-snug sm:text-2xl">{sentence}</p>
+                <p data-testid="verdict-sentence" className="mt-9 max-w-2xl text-xl leading-snug sm:text-2xl">
+                  {sentence}
+                </p>
               </div>
               <div className="mt-7 flex flex-wrap gap-3">
-                <CopyButton
+                <ActionButton
                   label="Copy link"
+                  doneLabel="Copied"
                   icon={<Link2 className="size-4" aria-hidden />}
-                  getText={() => shareLink(inputs)}
+                  run={() => copyText(shareLink(inputs))}
                 />
-                <CopyButton
-                  label="Copy summary"
+                <ActionButton
+                  label="Copy experiment brief"
+                  doneLabel="Copied"
                   icon={<ClipboardList className="size-4" aria-hidden />}
-                  getText={() => buildSummary(inputs, analysis, shareLink(inputs))}
+                  run={() => copyText(brief())}
+                />
+                <ActionButton
+                  label="Download brief (.md)"
+                  doneLabel="Downloaded"
+                  icon={<Download className="size-4" aria-hidden />}
+                  run={async () => {
+                    await deliverFile(new Blob([brief()], { type: "text/markdown;charset=utf-8" }), "worth-it-experiment-brief.md");
+                    return true;
+                  }}
+                />
+                <ActionButton
+                  label={full ? `Comparison full (${MAX_SCENARIOS})` : "Add to comparison"}
+                  doneLabel="Added"
+                  disabled={full}
+                  icon={<Plus className="size-4" aria-hidden />}
+                  run={() => {
+                    if (full) return false;
+                    setScenarios((prev) =>
+                      addScenario(prev, {
+                        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+                        name: activePreset?.name ?? `Scenario ${prev.length + 1}`,
+                        inputs,
+                      }),
+                    );
+                    setCompareOpen(true);
+                    return true;
+                  }}
                 />
               </div>
             </section>
 
-            <section aria-labelledby="test-heading">
-              <div id="test-heading">
-                <SectionHeading
-                  index="01"
-                  title="The test"
-                  note={`${inputs.confidence}% confidence - ${POWER * 100}% power - 50/50 split`}
-                />
+            <section aria-labelledby="money-heading" className="border-2 border-signal bg-surface px-5 pb-1 pt-4 sm:px-7">
+              <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
+                <span className="font-mono text-xs text-signal">01</span>
+                <h2 id="money-heading" className="font-display text-3xl uppercase tracking-wide text-signal">
+                  The money
+                </h2>
+                <p className="font-mono text-xs text-muted-foreground sm:ml-auto">
+                  Over {horizon}, if the {formatPercent(inputs.lift)} lift is real
+                </p>
               </div>
+              <dl className="mt-1 grid grid-cols-2 gap-x-8 [&>div:nth-last-child(-n+2)]:border-b-0">
+                <Stat
+                  label="Projected ROI"
+                  value={formatMultiple(analysis.roiMultiple)}
+                  emphasis
+                  note={`${formatRoiPercent(analysis.roiMultiple)} return - net revenue divided by cost`}
+                />
+                <Stat
+                  label="Net incremental revenue"
+                  value={money(analysis.netRevenueOverHorizon)}
+                  emphasis
+                  note={`${money(analysis.extraRevenueOverHorizon)} gross minus ${money(inputs.cost)} cost`}
+                />
+                <Stat
+                  label="Cost recovery"
+                  value={formatMultiple(analysis.costRecoveryMultiple)}
+                  note={
+                    analysis.costRecoveryMultiple >= 1
+                      ? `The win pays for the test ${formatMultiple(analysis.costRecoveryMultiple).replace("x", "")} times over`
+                      : "The win does not cover the cost of the test"
+                  }
+                />
+                <Stat
+                  label="Weekly revenue if shipped"
+                  value={money(analysis.extraRevenuePerWeek)}
+                  note="Extra per week once the winner is live on all traffic"
+                />
+              </dl>
+            </section>
+          </div>
+
+          {/* ---------- Inputs ---------- */}
+          <section
+            aria-labelledby="inputs-heading"
+            className="min-w-0 lg:col-span-5 lg:col-start-1 lg:row-span-2 lg:row-start-1"
+          >
+            <div className="flex items-baseline justify-between gap-4 border-t-2 border-foreground pt-3">
+              <h2 id="inputs-heading" className="font-display text-2xl uppercase tracking-wide">
+                Your experiment
+              </h2>
+              <button
+                type="button"
+                onClick={() => setInputs((prev) => ({ ...DEFAULT_INPUTS, currency: prev.currency }))}
+                className="inline-flex items-center gap-1.5 font-mono text-xs uppercase tracking-widest text-muted-foreground hover:text-signal focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-signal"
+              >
+                <RotateCcw className="size-3.5" aria-hidden />
+                Reset
+              </button>
+            </div>
+
+            <div role="group" aria-label="Presets" className="mt-4 flex flex-wrap gap-2 pb-5">
+              {PRESETS.map((preset) => {
+                const active = activePreset === preset;
+                return (
+                  <button
+                    key={preset.name}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setInputs((prev) => ({ ...preset.inputs, currency: prev.currency }))}
+                    className={`h-10 border px-3.5 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-signal ${
+                      active
+                        ? "border-signal bg-signal text-signal-foreground"
+                        : "border-input hover:border-signal hover:text-signal"
+                    }`}
+                  >
+                    {preset.name}
+                  </button>
+                );
+              })}
+            </div>
+
+            <SliderField
+              label="Weekly visitors to the page being tested"
+              hint="Everyone who reaches the page in a normal week."
+              value={inputs.visitors}
+              limit={LIMITS.visitors}
+              scale="log"
+              valueText={`${formatNumber(inputs.visitors)} visitors per week`}
+              onChange={(v) => set("visitors", v)}
+            />
+            <SliderField
+              label="Traffic entered into the experiment"
+              hint={`${formatNumber(entering)} of ${formatNumber(inputs.visitors)} weekly visitors enter the test. Less traffic in means a longer run.`}
+              value={inputs.allocation}
+              limit={LIMITS.allocation}
+              step={5}
+              suffix="%"
+              valueText={formatPercent(inputs.allocation)}
+              onChange={(v) => set("allocation", v)}
+            />
+            <ChoiceRow
+              hint={
+                inputs.variants > 2
+                  ? `Control plus ${inputs.variants - 1} variants, split equally. More arms means slower learning, and no multiple-comparison correction is applied.`
+                  : "Control plus one variant, split equally. More arms means slower learning."
+              }
+            >
+              <Segmented
+                legend="Number of variants, including control"
+                options={VARIANT_COUNTS.map((n) => ({ value: n as number, label: String(n) }))}
+                value={inputs.variants}
+                onChange={(n) => set("variants", n)}
+              />
+            </ChoiceRow>
+            <SliderField
+              label="Baseline conversion rate"
+              hint="What the page converts at today."
+              value={inputs.baseline}
+              limit={LIMITS.baseline}
+              step={0.1}
+              suffix="%"
+              valueText={formatPercent(inputs.baseline)}
+              onChange={(v) => set("baseline", v)}
+            />
+            <SliderField
+              label="Expected relative lift"
+              hint={`Relative, not points: ${formatPercent(inputs.baseline)} becomes ${formatPercent(inputs.baseline * (1 + inputs.lift / 100))}.`}
+              value={inputs.lift}
+              limit={LIMITS.lift}
+              step={0.5}
+              suffix="%"
+              valueText={formatPercent(inputs.lift)}
+              onChange={(v) => set("lift", v)}
+            />
+            <SliderField
+              label="Revenue or LTV per conversion"
+              hint="What one extra conversion is worth to you."
+              value={inputs.value}
+              limit={LIMITS.value}
+              scale="log"
+              prefix={symbol}
+              valueText={money(inputs.value)}
+              onChange={(v) => set("value", v)}
+              aside={
+                <Segmented
+                  legend="Currency"
+                  hideLegend
+                  options={CURRENCIES.map((c) => ({ value: c, label: c }))}
+                  value={inputs.currency}
+                  onChange={(c) => set("currency", c)}
+                />
+              }
+            />
+            <SliderField
+              label="Experiment cost to build and run"
+              hint="Design, build, tooling and the hours nobody counts."
+              value={inputs.cost}
+              limit={LIMITS.cost}
+              scale="log"
+              prefix={symbol}
+              valueText={money(inputs.cost)}
+              onChange={(v) => set("cost", v)}
+            />
+            <SliderField
+              label="Payback horizon"
+              hint="How long the win gets to earn its cost back."
+              value={inputs.horizon}
+              limit={LIMITS.horizon}
+              suffix="wks"
+              valueText={horizon}
+              onChange={(v) => set("horizon", v)}
+            />
+            <div className="grid grid-cols-2 gap-x-6 border-y border-border py-5">
+              <Segmented
+                legend="Confidence level"
+                options={[
+                  { value: 90, label: "90%" },
+                  { value: 95, label: "95%" },
+                ]}
+                value={inputs.confidence}
+                onChange={(c) => set("confidence", c)}
+              />
+              <Segmented
+                legend="Power"
+                options={POWERS.map((p) => ({ value: p, label: `${p}%` }))}
+                value={inputs.power}
+                onChange={(p) => set("power", p)}
+              />
+              <p className="col-span-2 mt-3 text-sm text-muted-foreground">
+                Confidence guards against false wins. Power is the chance of spotting a real one - at{" "}
+                {inputs.power}% you miss about {100 - inputs.power} in 100.
+              </p>
+            </div>
+          </section>
+
+          {/* ---------- Detail ---------- */}
+          <div className="min-w-0 space-y-14 lg:col-span-7 lg:col-start-6 lg:row-start-2">
+            <section aria-labelledby="lever-heading" className="border border-input px-5 py-5 sm:px-7">
+              <h2 id="lever-heading" className="font-mono text-[0.7rem] uppercase tracking-widest text-signal">
+                {lever.title}
+              </h2>
+              <p data-testid="lever-headline" className="mt-3 text-2xl font-semibold leading-snug sm:text-3xl">
+                {lever.headline}
+              </p>
+              <dl className="mt-5 grid gap-x-8 sm:grid-cols-2">
+                {lever.items.map((item) => (
+                  <div key={item.label} className="min-w-0 border-t border-border py-4">
+                    <dt className="font-mono text-[0.7rem] uppercase tracking-widest text-muted-foreground">
+                      {item.label}
+                    </dt>
+                    <dd className="mt-1 break-words font-display text-3xl leading-none tabular-nums sm:text-4xl">
+                      {item.value}
+                    </dd>
+                    <dd className="mt-2 font-mono text-xs leading-relaxed text-muted-foreground">{item.note}</dd>
+                  </div>
+                ))}
+              </dl>
+            </section>
+
+            <section aria-labelledby="test-heading">
+              <SectionHeading
+                id="test-heading"
+                index="02"
+                title="The test"
+                note={`${inputs.confidence}% confidence - ${inputs.power}% power - ${inputs.variants} arms`}
+              />
               <dl className="grid grid-cols-2 gap-x-8">
                 <Stat
                   label="Sample per variant"
@@ -336,27 +663,30 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
                 <Stat
                   label="Total sample"
                   value={formatNumber(analysis.sampleTotal)}
-                  note="Control plus one variant"
+                  note={`${inputs.variants} arms x ${formatNumber(analysis.samplePerVariant)}`}
                 />
                 <Stat
                   label="Runtime in days"
                   value={formatNumber(analysis.runtimeDays)}
                   emphasis
-                  note={`At ${formatNumber(inputs.visitors)} visitors per week`}
+                  note={`At ${formatNumber(entering)} visitors entering per week`}
                 />
                 <Stat
                   label="Runtime in weeks"
                   value={formatNumber(analysis.runtimeWeeks, 1)}
                   emphasis
-                  note={`Over ${SLOW_RUNTIME_WEEKS} is slow - over ${KILL_RUNTIME_WEEKS} is dead`}
+                  note={`Over ${SLOW_RUNTIME_WEEKS} needs a strong payoff - over ${BIGGER_RUNTIME_WEEKS} is slow - over ${KILL_RUNTIME_WEEKS} is dead`}
                 />
               </dl>
             </section>
 
             <section aria-labelledby="lift-heading">
-              <div id="lift-heading">
-                <SectionHeading index="02" title="If the lift is real" note={`${formatPercent(inputs.lift)} relative lift, shipped to all traffic`} />
-              </div>
+              <SectionHeading
+                id="lift-heading"
+                index="03"
+                title="If the lift is real"
+                note={`${formatPercent(inputs.lift)} relative lift, shipped to all traffic`}
+              />
               <dl className="grid grid-cols-2 gap-x-8">
                 <Stat
                   label="Extra conversions per week"
@@ -369,52 +699,75 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
                   note={`Extra conversions x ${money(inputs.value)}`}
                 />
                 <Stat
-                  label={`Extra conversions over ${formatWeeks(inputs.horizon)}`}
+                  label={`Extra conversions over ${horizon}`}
                   value={formatNumber(analysis.extraConversionsOverHorizon, 0)}
                   note="Across the payback horizon"
                 />
                 <Stat
-                  label={`Extra revenue over ${formatWeeks(inputs.horizon)}`}
+                  label={`Extra revenue over ${horizon}`}
                   value={money(analysis.extraRevenueOverHorizon)}
-                  note={`Against a cost of ${money(inputs.cost)}`}
+                  note={`Gross, before the ${money(inputs.cost)} cost`}
                 />
               </dl>
             </section>
 
             <section aria-labelledby="bar-heading">
-              <div id="bar-heading">
-                <SectionHeading index="03" title="The bar to clear" note={`Cost ${money(inputs.cost)} - horizon ${formatWeeks(inputs.horizon)}`} />
-              </div>
+              <SectionHeading
+                id="bar-heading"
+                index="04"
+                title="The bar to clear"
+                note={`Cost ${money(inputs.cost)} - horizon ${horizon}`}
+              />
               <dl className="grid grid-cols-2 gap-x-8">
                 <Stat
                   label="Break-even relative lift"
                   value={formatPercent(analysis.breakEvenLift)}
                   emphasis
+                  size="md"
                   note={
                     headroom >= 1
-                      ? `You expect ${formatPercent(inputs.lift)} - ${formatNumber(headroom, 1)}x the lift you need`
+                      ? `You expect ${formatPercent(inputs.lift)} - ${formatMultiple(headroom)} the lift you need`
                       : `You expect ${formatPercent(inputs.lift)} - short of what you need`
                   }
                 />
                 <Stat
-                  label="Payback time"
+                  label="Maximum justifiable cost"
+                  value={money(analysis.levers.maxCost)}
+                  size="md"
+                  note={`Spend more than this and your ${formatPercent(inputs.lift)} lift cannot pay it back in ${horizon}`}
+                />
+                <Stat
+                  label="Payback after shipping"
                   value={formatWeeks(analysis.paybackWeeks)}
                   emphasis
+                  size="md"
                   note={
                     analysis.paybackWeeks < 2
                       ? `Of the win needed to cover the cost - about ${formatDays(Math.ceil(analysis.paybackWeeks * 7))}`
                       : "Of the win needed to cover the cost"
                   }
                 />
+                <Stat
+                  label="Payback from test start"
+                  value={formatWeeks(analysis.paybackFromStartWeeks)}
+                  emphasis
+                  size="md"
+                  note={`About ${formatWeeks(Math.ceil(analysis.paybackFromStartWeeks))} from today, including the ${formatWeeks(analysis.runtimeWeeks).replace(/s$/, "")} test`}
+                />
               </dl>
             </section>
 
             <section aria-labelledby="sensitivity-heading">
-              <div id="sensitivity-heading">
-                <SectionHeading index="04" title="What if the lift is different" note="Same traffic, baseline and confidence" />
-              </div>
+              <SectionHeading
+                id="sensitivity-heading"
+                index="05"
+                title="What if the lift is different"
+                note="Same traffic, baseline, arms and confidence"
+              />
               <table className="mt-2 w-full border-collapse text-left">
-                <caption className="sr-only">Runtime and extra weekly revenue at 2%, 5%, 10% and 20% relative lift</caption>
+                <caption className="sr-only">
+                  Runtime and extra weekly revenue at 2%, 5%, 10% and 20% relative lift, and at your expected lift
+                </caption>
                 <thead>
                   <tr className="font-mono text-[0.7rem] uppercase tracking-widest text-muted-foreground">
                     <th scope="col" className="py-3 pr-3 font-normal">Lift</th>
@@ -426,24 +779,26 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
                   {analysis.sensitivity.map((row) => (
                     <tr
                       key={row.lift}
-                      data-closest={row.closest}
-                      className={`border-t border-border ${row.closest ? "bg-surface" : ""}`}
+                      data-yours={row.yours}
+                      className={`border-t border-border ${row.yours ? "bg-surface" : ""}`}
                     >
                       <th
                         scope="row"
-                        className={`w-[22%] border-l-4 py-4 pl-3 pr-3 font-display text-3xl font-normal tabular-nums sm:text-4xl ${
-                          row.closest ? "border-signal text-signal" : "border-transparent"
+                        className={`w-[24%] border-l-4 py-4 pl-3 pr-3 font-display text-3xl font-normal tabular-nums sm:text-4xl ${
+                          row.yours ? "border-signal text-signal" : "border-transparent"
                         }`}
                       >
-                        {row.lift}%
-                        {row.closest ? (
-                          <span className="block pt-1 font-mono text-[0.6rem] uppercase tracking-widest">
-                            Closest to yours
-                          </span>
+                        {formatPercent(row.lift)}
+                        {row.yours ? (
+                          <span className="block pt-1 font-mono text-[0.6rem] uppercase tracking-widest">Your lift</span>
                         ) : null}
                       </th>
                       <td className="w-[30%] py-4 pr-3 align-middle font-mono text-sm tabular-nums sm:text-base">
-                        <span className={row.runtimeWeeks > KILL_RUNTIME_WEEKS ? "text-muted-foreground line-through decoration-1" : ""}>
+                        <span
+                          className={
+                            row.runtimeWeeks > KILL_RUNTIME_WEEKS ? "text-muted-foreground line-through decoration-1" : ""
+                          }
+                        >
                           {formatWeeks(row.runtimeWeeks)}
                         </span>
                         <span className="block text-xs text-muted-foreground">{formatDays(row.runtimeDays)}</span>
@@ -452,8 +807,8 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
                         <span className="font-mono text-sm tabular-nums sm:text-base">{money(row.weeklyRevenue)}</span>
                         <span
                           aria-hidden
-                          className={`mt-2 block h-2 ${row.closest ? "bg-signal" : "bg-muted-foreground/50"}`}
-                          style={{ width: `${Math.max(2, (row.weeklyRevenue / maxWeeklyRevenue) * 100)}%` }}
+                          className={`mt-2 block h-2 ${row.yours ? "bg-signal" : "bg-muted-foreground/50"}`}
+                          style={{ width: `${Math.max(2, (row.weeklyRevenue / maxWeeklyRevenue) * 100).toFixed(2)}%` }}
                         />
                       </td>
                     </tr>
@@ -461,16 +816,121 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
                 </tbody>
               </table>
               <p className="mt-3 font-mono text-xs text-muted-foreground">
-                Struck-through runtimes are past {KILL_RUNTIME_WEEKS} weeks. Small lifts are cheap to promise and expensive to prove.
+                Struck-through runtimes are past {KILL_RUNTIME_WEEKS} weeks. Small lifts are cheap to promise and
+                expensive to prove.
               </p>
             </section>
 
-            <section aria-labelledby="assumptions-heading">
-              <div id="assumptions-heading">
-                <SectionHeading index="05" title="Assumptions" note="Honest limitations, plainly stated" />
-              </div>
+            <div>
+              <CollapsibleSection
+                id="compare-heading"
+                index="06"
+                title="Compare experiments"
+                note={`${scenarios.length} of ${MAX_SCENARIOS} saved - in this browser only`}
+                open={compareOpen}
+                onToggle={() => setCompareOpen((o) => !o)}
+              >
+                {ranked.length === 0 ? (
+                  <p className="border-b border-border py-5 text-muted-foreground">
+                    Nothing saved yet. Set up a scenario, press "Add to comparison", then change the inputs and add
+                    the next one. The best use of your budget rises to the top.
+                  </p>
+                ) : (
+                  <>
+                    <p className="py-3 font-mono text-xs text-muted-foreground">
+                      Ranked by net revenue over the horizon per week of runtime - the most money for the least
+                      waiting comes first.
+                    </p>
+                    <ol>
+                      {ranked.map((s) => {
+                        const cash = (n: number) => formatMoney(n, s.inputs.currency);
+                        return (
+                          <li key={s.id} data-testid="scenario" className="border-t border-border py-4">
+                            <div className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3">
+                              <span className="w-8 font-display text-4xl leading-none tabular-nums text-muted-foreground">
+                                {s.rank}
+                              </span>
+                              <input
+                                id={`${nameId}-${s.id}`}
+                                aria-label={`Name of scenario ranked ${s.rank}`}
+                                value={s.name}
+                                maxLength={40}
+                                onChange={(e) =>
+                                  setScenarios((prev) =>
+                                    prev.map((p) => (p.id === s.id ? { ...p, name: e.target.value } : p)),
+                                  )
+                                }
+                                className="h-10 w-full min-w-0 border-b border-dashed border-input bg-transparent text-lg font-semibold outline-hidden focus:border-solid focus:border-signal"
+                              />
+                              <span
+                                className={`shrink-0 border-2 px-2 py-1 font-display text-base uppercase leading-none ${VERDICT_CHIP[s.analysis.verdict]}`}
+                              >
+                                {s.analysis.verdict}
+                              </span>
+                            </div>
+                            <dl className="mt-4 grid grid-cols-2 gap-x-6 gap-y-3 pl-11 font-mono text-sm tabular-nums sm:grid-cols-5">
+                              {(
+                                [
+                                  ["Runtime", formatWeeks(s.analysis.runtimeWeeks)],
+                                  ["Net revenue", cash(s.analysis.netRevenueOverHorizon)],
+                                  ["ROI", formatMultiple(s.analysis.roiMultiple)],
+                                  ["Break-even lift", formatPercent(s.analysis.breakEvenLift)],
+                                  ["Net per test week", cash(Math.round(s.analysis.impactEfficiency))],
+                                ] as const
+                              ).map(([label, value]) => (
+                                <div key={label} className="min-w-0">
+                                  <dt className="text-[0.65rem] uppercase tracking-widest text-muted-foreground">
+                                    {label}
+                                  </dt>
+                                  <dd className="mt-0.5 break-words">{value}</dd>
+                                </div>
+                              ))}
+                            </dl>
+                            <div className="mt-3 flex flex-wrap gap-x-5 gap-y-1 pl-11">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setInputs(s.inputs);
+                                  document.getElementById("verdict")?.scrollIntoView({ block: "start" });
+                                }}
+                                className="inline-flex h-9 items-center gap-1.5 font-mono text-xs uppercase tracking-widest hover:text-signal focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-signal"
+                              >
+                                <Upload className="size-3.5" aria-hidden />
+                                Load into calculator
+                                <span className="sr-only">: {s.name}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setScenarios((prev) => prev.filter((p) => p.id !== s.id))}
+                                className="inline-flex h-9 items-center gap-1.5 font-mono text-xs uppercase tracking-widest text-muted-foreground hover:text-signal focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-signal"
+                              >
+                                <Trash2 className="size-3.5" aria-hidden />
+                                Remove
+                                <span className="sr-only">: {s.name}</span>
+                              </button>
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ol>
+                    <p className="border-t border-border pt-3 font-mono text-xs text-muted-foreground">
+                      Saved in this browser only. Nothing is sent anywhere.
+                    </p>
+                  </>
+                )}
+              </CollapsibleSection>
+            </div>
+
+            <CollapsibleSection
+              id="assumptions-heading"
+              index="07"
+              title="Assumptions"
+              note="Honest limitations, plainly stated"
+              open={assumptionsOpen}
+              onToggle={() => setAssumptionsOpen((o) => !o)}
+            >
               <ul className="mt-2 grid gap-x-8 sm:grid-cols-2">
-                {ASSUMPTIONS.map(([title, body]) => (
+                {assumptions(inputs).map(([title, body]) => (
                   <li key={title} className="border-b border-border py-4">
                     <p className="font-semibold">{title}</p>
                     <p className="mt-1 text-sm leading-relaxed text-muted-foreground">{body}</p>
@@ -478,15 +938,14 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
                 ))}
               </ul>
               <p className="mt-4 text-sm leading-relaxed text-muted-foreground">
-                Sample size uses a two-proportion z-test. An expected lift above {MAX_REALISTIC_LIFT}% is
-                treated as unrealistic. This is a planning tool - it tells you whether to start, not what you
-                will find.
+                Sample size uses a two-proportion z-test. An expected lift above {MAX_REALISTIC_LIFT}% is treated as
+                unrealistic. This is a planning tool - it tells you whether to start, not what you will find.
               </p>
-            </section>
+            </CollapsibleSection>
           </div>
         </main>
 
-        <footer className="border-t border-border py-8 text-sm text-muted-foreground">
+        <footer className="border-t border-border pb-24 pt-8 text-sm text-muted-foreground sm:pb-10">
           <p>
             Built by{" "}
             <a
@@ -502,20 +961,6 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
           <p className="mt-2 font-mono text-xs">No tracking. No accounts. Nothing leaves your browser.</p>
         </footer>
       </div>
-
-      {/* Phone: keep the verdict in view while adjusting inputs */}
-      <a
-        href="#verdict"
-        aria-hidden
-        tabIndex={-1}
-        className="fixed inset-x-0 bottom-0 z-20 flex items-center justify-between gap-4 border-t-2 border-signal bg-background/95 px-5 py-3 backdrop-blur-sm lg:hidden"
-      >
-        <span className="font-display text-3xl uppercase leading-none text-signal">{analysis.verdict}</span>
-        <span className="text-right font-mono text-xs leading-tight text-muted-foreground">
-          {formatDays(analysis.runtimeDays)} to run
-          <span className="block">break-even {formatPercent(analysis.breakEvenLift)}</span>
-        </span>
-      </a>
     </div>
   );
 }

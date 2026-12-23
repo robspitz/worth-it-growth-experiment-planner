@@ -1,15 +1,19 @@
 /** Inputs, presets, URL parsing, formatting and copy for the planner. Client-safe. */
 import {
   KILL_RUNTIME_WEEKS,
-  POWER,
+  MAX_REALISTIC_LIFT,
+  analyse,
   type Analysis,
   type Confidence,
   type ExperimentInputs,
+  type Power,
 } from "./experiment-stats";
 
 export type Currency = "EUR" | "GBP" | "USD";
 export const CURRENCIES: readonly Currency[] = ["EUR", "GBP", "USD"];
 export const CURRENCY_SYMBOL: Record<Currency, string> = { EUR: "€", GBP: "£", USD: "$" };
+export const POWERS: readonly Power[] = [70, 80, 90];
+export const VARIANT_COUNTS = [2, 3, 4, 5] as const;
 
 export interface PlannerInputs extends ExperimentInputs {
   currency: Currency;
@@ -17,16 +21,27 @@ export interface PlannerInputs extends ExperimentInputs {
 
 export const DEFAULT_INPUTS: PlannerInputs = {
   visitors: 8000,
+  allocation: 100,
+  variants: 2,
   baseline: 4,
   lift: 15,
   value: 300,
   cost: 4000,
   horizon: 12,
   confidence: 95,
+  power: 80,
   currency: "EUR",
 };
 
-export type NumericKey = "visitors" | "baseline" | "lift" | "value" | "cost" | "horizon";
+export type NumericKey =
+  | "visitors"
+  | "allocation"
+  | "variants"
+  | "baseline"
+  | "lift"
+  | "value"
+  | "cost"
+  | "horizon";
 
 export interface Limit {
   min: number;
@@ -36,6 +51,8 @@ export interface Limit {
 
 export const LIMITS: Record<NumericKey, Limit> = {
   visitors: { min: 100, max: 10_000_000, decimals: 0 },
+  allocation: { min: 5, max: 100, decimals: 0 },
+  variants: { min: 2, max: 5, decimals: 0 },
   baseline: { min: 0.1, max: 50, decimals: 1 },
   lift: { min: 1, max: 100, decimals: 1 },
   value: { min: 1, max: 100_000, decimals: 0 },
@@ -43,7 +60,16 @@ export const LIMITS: Record<NumericKey, Limit> = {
   horizon: { min: 1, max: 52, decimals: 0 },
 };
 
-const NUMERIC_KEYS: readonly NumericKey[] = ["visitors", "baseline", "lift", "value", "cost", "horizon"];
+const NUMERIC_KEYS: readonly NumericKey[] = [
+  "visitors",
+  "allocation",
+  "variants",
+  "baseline",
+  "lift",
+  "value",
+  "cost",
+  "horizon",
+];
 
 export function clampTo(limit: Limit, n: number): number {
   const factor = 10 ** limit.decimals;
@@ -56,22 +82,27 @@ export interface Preset {
   inputs: Omit<PlannerInputs, "currency">;
 }
 
+const PRESET_BASE = { allocation: 100, variants: 2, power: 80 } as const;
+
 export const PRESETS: readonly Preset[] = [
   {
     name: "B2B SaaS trial",
-    inputs: { visitors: 3500, baseline: 2.5, lift: 20, value: 1800, cost: 6000, horizon: 26, confidence: 95 },
+    inputs: { ...PRESET_BASE, visitors: 3500, baseline: 2.5, lift: 20, value: 1800, cost: 6000, horizon: 26, confidence: 95 },
   },
   {
     name: "Ecommerce checkout",
-    inputs: { visitors: 60000, baseline: 3, lift: 8, value: 85, cost: 5000, horizon: 12, confidence: 95 },
+    inputs: { ...PRESET_BASE, visitors: 60000, baseline: 3, lift: 8, value: 85, cost: 5000, horizon: 12, confidence: 95 },
   },
   {
     name: "Landing page signup",
-    inputs: { visitors: 2500, baseline: 12, lift: 10, value: 12, cost: 3500, horizon: 8, confidence: 90 },
+    inputs: { ...PRESET_BASE, visitors: 2500, baseline: 12, lift: 10, value: 12, cost: 3500, horizon: 8, confidence: 90 },
   },
 ];
 
-/** Reads shared-link query params. Unknown or invalid values are dropped, numbers are clamped. */
+/**
+ * Reads shared-link query params. Unknown or invalid values are dropped and numbers are clamped,
+ * so links made before allocation, variants and power existed still load with the defaults.
+ */
 export function parseSearch(search: Record<string, unknown>): Partial<PlannerInputs> {
   const out: Partial<PlannerInputs> = {};
   for (const key of NUMERIC_KEYS) {
@@ -81,6 +112,8 @@ export function parseSearch(search: Record<string, unknown>): Partial<PlannerInp
   }
   const confidence = Number(search["confidence"]);
   if (confidence === 90 || confidence === 95) out.confidence = confidence satisfies Confidence;
+  const power = Number(search["power"]);
+  if (power === 70 || power === 80 || power === 90) out.power = power satisfies Power;
   const currency = search["currency"];
   if (typeof currency === "string") {
     const match = CURRENCIES.find((c) => c === currency.toUpperCase());
@@ -93,6 +126,7 @@ export function toQueryString(inputs: PlannerInputs): string {
   const params = new URLSearchParams();
   for (const key of NUMERIC_KEYS) params.set(key, String(inputs[key]));
   params.set("confidence", String(inputs.confidence));
+  params.set("power", String(inputs.power));
   params.set("currency", inputs.currency);
   return params.toString();
 }
@@ -108,18 +142,35 @@ export function formatNumber(n: number, maxDecimals = 0): string {
 
 export function formatMoney(n: number, currency: Currency): string {
   if (!Number.isFinite(n)) return "n/a";
-  const decimals = Math.abs(n) < 100 && !Number.isInteger(n) ? 2 : 0;
-  return `${CURRENCY_SYMBOL[currency]}${new Intl.NumberFormat(LOCALE, {
+  const abs = Math.abs(n);
+  const decimals = abs < 100 && !Number.isInteger(abs) ? 2 : 0;
+  return `${n < 0 ? "-" : ""}${CURRENCY_SYMBOL[currency]}${new Intl.NumberFormat(LOCALE, {
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals,
-  }).format(n)}`;
+  }).format(abs)}`;
 }
 
 export function formatPercent(n: number): string {
   if (!Number.isFinite(n)) return "n/a";
   if (n > 1000) return ">1,000%";
-  const decimals = n < 1 ? 2 : n < 100 ? 1 : 0;
+  const decimals = Math.abs(n) < 1 ? 2 : Math.abs(n) < 100 ? 1 : 0;
   return `${formatNumber(n, decimals)}%`;
+}
+
+export function formatMultiple(n: number): string {
+  if (!Number.isFinite(n)) return "n/a";
+  return `${formatNumber(n, Math.abs(n) < 100 ? 1 : 0)}x`;
+}
+
+/** ROI as a percentage, uncapped: 28.4x reads as 2,840%. */
+export function formatRoiPercent(multiple: number): string {
+  if (!Number.isFinite(multiple)) return "n/a";
+  return `${formatNumber(multiple * 100)}%`;
+}
+
+/** "a 15%" or "an 8%", so sentences read properly whatever the number. */
+export function withArticle(formatted: string): string {
+  return `${/^(8|11[.,%]|18[.,%])/.test(formatted) ? "an" : "a"} ${formatted}`;
 }
 
 export function formatWeeks(weeks: number): string {
@@ -136,45 +187,275 @@ export function formatDays(days: number): string {
 
 /* ---------- copy ---------- */
 
+function joinOr(parts: string[]): string {
+  if (parts.length <= 1) return parts.join("");
+  if (parts.length === 2) return `${parts[0]} or ${parts[1]}`;
+  return `${parts.slice(0, -1).join(", ")}, or ${parts[parts.length - 1]}`;
+}
+
+/** Ways to speed the test up. Only names levers that exist as inputs right now. */
+function speedLevers(inputs: PlannerInputs): string {
+  const levers = ["test a bolder change"];
+  if (inputs.variants > 2) levers.push("cut variants");
+  if (inputs.allocation < 100) levers.push("enter more of your traffic");
+  levers.push("move it to a higher-traffic page");
+  const sentence = joinOr(levers);
+  return `${sentence.charAt(0).toUpperCase()}${sentence.slice(1)}.`;
+}
+
 export function verdictSentence(inputs: PlannerInputs, a: Analysis): string {
   const lift = formatPercent(inputs.lift);
+  const money = (n: number) => formatMoney(n, inputs.currency);
   switch (a.reason) {
     case "unrealistic-lift":
-      return `A ${lift} relative lift is a wish, not a forecast. Most tests land in single digits - plan on a number you could defend, then ask again.`;
+      return `A relative lift of ${lift} is a wish, not a forecast. Most tests land in single digits - plan on a number you could defend, then ask again.`;
     case "cannot-pay-back":
-      return `You need a ${formatPercent(a.breakEvenLift)} lift just to earn back ${formatMoney(inputs.cost, inputs.currency)} in ${formatWeeks(inputs.horizon)}, and you are expecting ${lift}. It cannot pay back - put the budget somewhere that can.`;
+      return `You need ${withArticle(formatPercent(a.breakEvenLift))} lift just to earn back ${money(inputs.cost)} in ${formatWeeks(inputs.horizon)}, and you are expecting ${lift}. It cannot pay back - put the budget somewhere that can.`;
     case "too-slow":
-      return `A trustworthy answer takes ${formatWeeks(a.runtimeWeeks)}. Anything past ${KILL_RUNTIME_WEEKS} weeks is a science project, not a test - this page does not have the traffic for it.`;
-    case "slow-but-pays":
-      return `It pays back, but ${formatWeeks(a.runtimeWeeks)} is too slow to learn from. Test a bolder change, cut variants, or move it to a higher-traffic page.`;
+      return `A trustworthy answer takes ${formatWeeks(a.runtimeWeeks)}. Anything past ${KILL_RUNTIME_WEEKS} weeks is a science project, not a test - this setup does not have the traffic for it.`;
+    case "slow-to-learn":
+      return `It pays back, but ${formatWeeks(a.runtimeWeeks)} is too slow to learn from, whatever the upside. ${speedLevers(inputs)}`;
+    case "slow-thin-payoff":
+      return `${formatWeeks(a.runtimeWeeks)} of waiting for ${money(a.netRevenueOverHorizon)} net is a thin return on ${money(inputs.cost)}. Swing bigger: ${speedLevers(inputs).replace(/^./, (c) => c.toLowerCase())}`;
+    case "slow-but-worth-it":
+      return `${formatWeeks(a.runtimeWeeks)} is slower than ideal, but ${money(a.netRevenueOverHorizon)} net on a ${money(inputs.cost)} bet is ${formatMultiple(a.roiMultiple)} your money. Worth the wait - run it.`;
     case "fast-and-pays":
-      return `Answer in ${formatDays(a.runtimeDays)}, break-even at a ${formatPercent(a.breakEvenLift)} lift, cost covered after ${formatWeeks(a.paybackWeeks)} of the win. Stop debating and ship it.`;
+      return `Answer in ${formatDays(a.runtimeDays)}, break-even at ${withArticle(formatPercent(a.breakEvenLift))} lift, ${money(a.netRevenueOverHorizon)} net if it wins. Stop debating and ship it.`;
   }
 }
 
-export function buildSummary(inputs: PlannerInputs, a: Analysis, link: string): string {
+export interface LeverItem {
+  label: string;
+  value: string;
+  note: string;
+}
+
+export interface LeverAdvice {
+  title: string;
+  headline: string;
+  items: LeverItem[];
+}
+
+/** "What would make this a clear yes?" - the biggest lever, with numbers from the current inputs. */
+export function leverAdvice(inputs: PlannerInputs, a: Analysis): LeverAdvice {
   const money = (n: number) => formatMoney(n, inputs.currency);
+  const L = a.levers;
+  const lift = formatPercent(inputs.lift);
+
+  const traffic = (weeks: 2 | 4): LeverItem => {
+    const needed = weeks === 2 ? L.trafficFor2Weeks : L.trafficFor4Weeks;
+    return {
+      label: `Traffic for a ${weeks}-week runtime`,
+      value: `${formatNumber(needed)} / week`,
+      note: `${formatMultiple(needed / inputs.visitors)} your ${formatNumber(inputs.visitors)} weekly visitors`,
+    };
+  };
+  const liftFor = (weeks: 2 | 4): LeverItem => {
+    const needed = weeks === 2 ? L.liftFor2Weeks : L.liftFor4Weeks;
+    return {
+      label: `Lift for a ${weeks}-week runtime`,
+      value: formatPercent(needed),
+      note:
+        needed > MAX_REALISTIC_LIFT
+          ? "At current traffic - not a realistic ask"
+          : `At current traffic - you expect ${lift}`,
+    };
+  };
+  const maxCost: LeverItem = {
+    label: "Maximum justifiable cost",
+    value: money(L.maxCost),
+    note: `Break-even spend at ${withArticle(lift)} lift over ${formatWeeks(inputs.horizon)} - you plan ${money(inputs.cost)}`,
+  };
+  const free: LeverItem[] = [];
+  if (inputs.allocation < 100) {
+    free.push({
+      label: "Runtime at 100% allocation",
+      value: formatWeeks(L.runtimeWeeksAtFullAllocation),
+      note: `Down from ${formatWeeks(a.runtimeWeeks)} at ${formatPercent(inputs.allocation)} of traffic`,
+    });
+  }
+  if (inputs.variants > 2) {
+    free.push({
+      label: "Runtime with 2 arms",
+      value: formatWeeks(L.runtimeWeeksWithTwoArms),
+      note: `Down from ${formatWeeks(a.runtimeWeeks)} with ${inputs.variants} arms`,
+    });
+  }
+
+  const speedHeadline = (target: 2 | 4, alreadyYes: boolean): string => {
+    const lead = alreadyYes ? "Already a yes. " : "";
+    if (inputs.allocation < 100 && L.runtimeWeeksAtFullAllocation <= target) {
+      return `${lead}Enter 100% of your traffic and this runs in ${formatWeeks(L.runtimeWeeksAtFullAllocation)}. That is the cheapest fix you have.`;
+    }
+    if (inputs.variants > 2 && L.runtimeWeeksWithTwoArms <= target) {
+      return `${lead}Cut to 2 arms and this runs in ${formatWeeks(L.runtimeWeeksWithTwoArms)}. Every extra arm is costing you time.`;
+    }
+    if (!alreadyYes) {
+      // A free lever that flips the verdict on its own beats buying traffic.
+      if (inputs.allocation < 100 && analyse({ ...inputs, allocation: 100 }).verdict === "RUN IT") {
+        return `Enter 100% of your traffic and this becomes a RUN IT - ${formatWeeks(L.runtimeWeeksAtFullAllocation)} instead of ${formatWeeks(a.runtimeWeeks)}. That is the cheapest fix you have.`;
+      }
+      if (inputs.variants > 2 && analyse({ ...inputs, variants: 2 }).verdict === "RUN IT") {
+        return `Cut to 2 arms and this becomes a RUN IT - ${formatWeeks(L.runtimeWeeksWithTwoArms)} instead of ${formatWeeks(a.runtimeWeeks)}. Every extra arm is costing you time.`;
+      }
+    }
+    const neededTraffic = target === 2 ? L.trafficFor2Weeks : L.trafficFor4Weeks;
+    const neededLift = target === 2 ? L.liftFor2Weeks : L.liftFor4Weeks;
+    const x = formatMultiple(neededTraffic / inputs.visitors);
+    const need = alreadyYes ? "You would need" : "You need";
+    if (neededLift > MAX_REALISTIC_LIFT) {
+      return `${lead}${need} ${x} the traffic to learn in ${target} weeks. Lift alone will not get you there.`;
+    }
+    return `${lead}${need} ${x} the traffic, or ${withArticle(formatPercent(neededLift))} lift, to learn in ${target} weeks.`;
+  };
+
+  switch (a.reason) {
+    case "unrealistic-lift": {
+      const sane = analyse({ ...inputs, lift: 20 });
+      return {
+        title: "What would make this a clear yes?",
+        headline: `Bring the lift down to ${MAX_REALISTIC_LIFT}% or less - a number you could defend in a review. At 20% this test takes ${formatWeeks(sane.runtimeWeeks)} and nets ${money(sane.netRevenueOverHorizon)}.`,
+        items: [
+          {
+            label: "Same test at a 20% lift",
+            value: sane.verdict,
+            note: `${formatWeeks(sane.runtimeWeeks)} runtime, ${money(sane.netRevenueOverHorizon)} net`,
+          },
+          maxCost,
+        ],
+      };
+    }
+    case "cannot-pay-back":
+      return {
+        title: "What would make this a clear yes?",
+        headline: `Get the cost under ${money(L.maxCost)}, or find ${withArticle(formatPercent(a.breakEvenLift))} lift. Until one of those is true, this loses money.`,
+        items: [
+          maxCost,
+          {
+            label: "Lift needed to break even",
+            value: formatPercent(a.breakEvenLift),
+            note: `Over ${formatWeeks(inputs.horizon)} - you expect ${lift}`,
+          },
+        ],
+      };
+    case "too-slow":
+    case "slow-to-learn":
+    case "slow-thin-payoff":
+      return {
+        title: "What would make this a clear yes?",
+        headline: speedHeadline(4, false),
+        items: [...free, traffic(4), traffic(2), liftFor(4), maxCost],
+      };
+    case "slow-but-worth-it":
+      return {
+        title: "What would make this faster?",
+        headline: speedHeadline(4, true),
+        items: [...free, traffic(4), traffic(2), liftFor(4), maxCost],
+      };
+    case "fast-and-pays":
+      if (a.runtimeWeeks <= 2) {
+        return {
+          title: "What would make this faster?",
+          headline: `Nothing to fix. You get an answer in ${formatDays(a.runtimeDays)} and could spend up to ${money(L.maxCost)} before this stops paying back.`,
+          items: [...free, maxCost],
+        };
+      }
+      return {
+        title: "What would make this faster?",
+        headline: speedHeadline(2, true),
+        items: [...free, traffic(2), liftFor(2), maxCost],
+      };
+  }
+}
+
+/** Honest limitations, written against the current inputs. */
+export function assumptions(inputs: PlannerInputs): readonly (readonly [string, string])[] {
+  const missed = 100 - inputs.power;
   return [
-    "Worth It? - experiment ROI check",
-    `Verdict: ${a.verdict}`,
+    [
+      `${formatPercent(inputs.allocation)} of traffic enters the test`,
+      inputs.allocation < 100
+        ? `Only ${formatNumber((inputs.visitors * inputs.allocation) / 100)} of ${formatNumber(inputs.visitors)} weekly visitors are in the experiment, so it runs longer. The rest see the page as it is today. Revenue is still counted on all traffic once the winner ships.`
+        : "Every weekly visitor to the page is in the experiment. Hold some back and the runtime stretches in proportion.",
+    ],
+    [
+      `${inputs.variants} arms, split equally`,
+      `Control plus ${inputs.variants - 1} ${inputs.variants === 2 ? "variant" : "variants"}, each getting the same share. Sample per arm stays the same, so more arms means slower learning.${inputs.variants > 2 ? " No multiple-comparison correction is applied - with several variants the real false-win rate is higher than the confidence level suggests." : ""}`,
+    ],
+    [
+      `${inputs.power}% power`,
+      `Power is the chance the test spots a lift that is really there. At ${inputs.power}%, about ${missed} in 100 real wins of this size will be missed. Higher power needs more visitors.`,
+    ],
+    [
+      `${inputs.confidence}% confidence, two-sided`,
+      `If the change does nothing, about ${100 - inputs.confidence} in 100 tests will still show a difference by chance. Two-sided means a variant that hurts conversion gets caught too.`,
+    ],
+    [
+      "No peeking correction",
+      "The sample size only holds if you wait for the full sample. Stopping early on a good day inflates false wins.",
+    ],
+    [
+      "Stable traffic and conversion",
+      "No seasonality, campaigns or novelty effects are modelled. Real weeks are lumpier.",
+    ],
+    [
+      "Constant revenue per conversion",
+      "Every extra conversion is assumed to be worth the same as today's average.",
+    ],
+    [
+      "Payback starts when the winner ships",
+      "No revenue is counted during the test itself, and shipping is assumed to happen the day the test ends.",
+    ],
+  ];
+}
+
+/** Markdown brief for Slack, Notion or leadership. */
+export function buildBrief(inputs: PlannerInputs, a: Analysis, link: string): string {
+  const money = (n: number) => formatMoney(n, inputs.currency);
+  const horizon = formatWeeks(inputs.horizon);
+  const lever = leverAdvice(inputs, a);
+  return [
+    "# Experiment brief - Worth It?",
+    "",
+    `## Verdict: ${a.verdict}`,
     verdictSentence(inputs, a),
     "",
-    "Inputs",
-    `- Weekly visitors: ${formatNumber(inputs.visitors)}`,
+    "## Hypothesis",
+    `- Weekly visitors to the page: ${formatNumber(inputs.visitors)}`,
+    `- Traffic entered into the experiment: ${formatPercent(inputs.allocation)}`,
+    `- Variants: ${inputs.variants} arms including control, equal split`,
     `- Baseline conversion rate: ${formatPercent(inputs.baseline)}`,
-    `- Expected relative lift: ${formatPercent(inputs.lift)}`,
+    `- Expected relative lift: ${formatPercent(inputs.lift)} (to ${formatPercent(inputs.baseline * (1 + inputs.lift / 100))})`,
     `- Value per conversion: ${money(inputs.value)}`,
     `- Experiment cost: ${money(inputs.cost)}`,
-    `- Payback horizon: ${formatWeeks(inputs.horizon)}`,
-    `- Confidence: ${inputs.confidence}% (power ${POWER * 100}%)`,
+    `- Payback horizon: ${horizon}`,
+    `- Confidence ${inputs.confidence}%, power ${inputs.power}%`,
     "",
-    "Results",
-    `- Sample size: ${formatNumber(a.samplePerVariant)} per variant (${formatNumber(a.sampleTotal)} total)`,
-    `- Runtime: ${formatDays(a.runtimeDays)} (${formatWeeks(a.runtimeWeeks)}) at a 50/50 split`,
-    `- If the lift is real: ${money(a.extraRevenuePerWeek)} extra per week, ${money(a.extraRevenueOverHorizon)} over ${formatWeeks(inputs.horizon)}`,
-    `- Break-even lift: ${formatPercent(a.breakEvenLift)}`,
-    `- Payback time: ${formatWeeks(a.paybackWeeks)}`,
+    "## Sample and runtime",
+    `- Sample size: ${formatNumber(a.samplePerVariant)} per variant, ${formatNumber(a.sampleTotal)} total`,
+    `- Runtime: ${formatDays(a.runtimeDays)} (${formatWeeks(a.runtimeWeeks)})`,
     "",
+    "## Financial impact (if the lift is real)",
+    `- Projected ROI over ${horizon}: ${formatMultiple(a.roiMultiple)} (${formatRoiPercent(a.roiMultiple)})`,
+    `- Net incremental revenue over ${horizon}: ${money(a.netRevenueOverHorizon)} (${money(a.extraRevenueOverHorizon)} gross minus ${money(inputs.cost)} cost)`,
+    `- Cost recovery: ${formatMultiple(a.costRecoveryMultiple)} the cost`,
+    `- Weekly revenue if shipped: ${money(a.extraRevenuePerWeek)}`,
+    "",
+    "## Break-even",
+    `- Break-even relative lift: ${formatPercent(a.breakEvenLift)}`,
+    `- Payback after shipping: ${formatWeeks(a.paybackWeeks)} of the win`,
+    `- Payback from test start: ${formatWeeks(a.paybackFromStartWeeks)}, including the test`,
+    `- Maximum justifiable cost at the expected lift: ${money(a.levers.maxCost)}`,
+    "",
+    "## Biggest lever",
+    lever.headline,
+    ...lever.items.map((item) => `- ${item.label}: ${item.value} (${item.note})`),
+    "",
+    "## Assumptions",
+    ...assumptions(inputs).map(([title, body]) => `- ${title}: ${body}`),
+    "",
+    "## Link",
     link,
+    "",
   ].join("\n");
 }
