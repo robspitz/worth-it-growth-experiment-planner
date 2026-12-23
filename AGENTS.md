@@ -28,3 +28,9 @@ use the editor.
   own key and store it in Secrets.
 - **Secrets.** Lovable manages them. Do not put secret values in the repo.
 <!-- LOVABLE:END -->
+
+## Project decisions
+- All experiment maths lives in `src/lib/experiment-stats.ts` as pure functions with no UI or formatting, covered by `src/test/experiment-stats.test.ts`. Why: the numbers must be testable and trustworthy on their own.
+- No backend, external requests or tracking: everything computes in the browser and fonts are bundled from `src/assets/fonts`. Why: the tool is promised as free, private and no-signup.
+- Form state is shared through URL query params parsed and clamped by `parseSearch` in `src/lib/planner.ts`. Why: links must reproduce a scenario safely.
+- The only vivid colour is the `--signal` token, switched by `data-verdict` on the page wrapper. Why: one accent that always means the current verdict.
