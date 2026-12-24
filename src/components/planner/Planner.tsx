@@ -376,8 +376,8 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
             <span>Growth Experiment ROI Planner</span>
             <span className="text-right">Free - no signup - runs in your browser</span>
           </div>
-          <h1 className="mt-8 font-display text-[clamp(4.5rem,17vw,13rem)] uppercase leading-[0.85] tracking-tight sm:mt-12">
-            Worth It<span className="text-signal">?</span>
+          <h1 className="mt-8 overflow-visible whitespace-nowrap py-1 pr-2 font-display text-[clamp(3.25rem,15.5vw,12.5rem)] uppercase leading-[1.05] tracking-tight sm:mt-12">
+            Worth It<span className="inline-block pl-[0.02em] text-signal">?</span>
           </h1>
           <p className="mt-6 max-w-2xl text-xl leading-snug text-muted-foreground sm:text-2xl">
             Should you run this experiment - or kill it before it eats your budget?
