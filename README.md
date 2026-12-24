@@ -4,6 +4,8 @@ Should you run that experiment? Worth It does the maths before you spend the tra
 
 **Live demo:** https://worthit.robspitz.com
 
+[![Worth It screenshot](https://worthit.robspitz.com/__l5e/og-image/KRpEHwexcLiidaKkfvmwiIUZ6VmqwR52vdYi58iqW-E/lovp_33mty9vgyw8mc9261kkcdxnyx1/7e4cc669048fa1ded0da6508fd19a174_1798117707037.png)](https://worthit.robspitz.com)
+
 I have watched marketing budgets get spent because the money was there, not because the numbers worked. This tool is my ROI-first philosophy as a calculator: put in your traffic, conversion rate, value per conversion and the lift you are hoping for, and it tells you whether the test is worth running - and what it would actually pay back.
 
 ## What it does
