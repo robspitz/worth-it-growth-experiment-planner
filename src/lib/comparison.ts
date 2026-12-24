@@ -16,7 +16,7 @@ export interface RankedScenario extends SavedScenario {
   rank: number;
 }
 
-/** Best first: net revenue over the horizon per week of runtime. */
+/** Best first: expected net revenue over the horizon per week of recommended runtime. */
 export function rankScenarios(scenarios: readonly SavedScenario[]): RankedScenario[] {
   return scenarios
     .map((scenario) => ({ ...scenario, analysis: analyse(scenario.inputs) }))

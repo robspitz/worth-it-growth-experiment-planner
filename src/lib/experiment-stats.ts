@@ -27,6 +27,8 @@ export interface ExperimentInputs {
   baseline: number;
   /** Expected relative lift, % */
   lift: number;
+  /** Chance the test wins, % */
+  chance: number;
   /** Revenue or LTV per conversion */
   value: number;
   /** Cost to build and run the experiment */
@@ -39,6 +41,9 @@ export interface ExperimentInputs {
 }
 
 export const DEFAULT_POWER: Power = 80;
+export const DEFAULT_CHANCE = 20;
+/** Never run shorter than this: two full weekly cycles, so weekdays and weekends are both covered */
+export const MIN_RUNTIME_DAYS = 14;
 export const MAX_REALISTIC_LIFT = 50;
 /** Past this runtime the test is killed */
 export const KILL_RUNTIME_WEEKS = 12;
@@ -46,7 +51,7 @@ export const KILL_RUNTIME_WEEKS = 12;
 export const BIGGER_RUNTIME_WEEKS = 6;
 /** Past this runtime the payoff has to be strong to justify the wait */
 export const SLOW_RUNTIME_WEEKS = 4;
-/** "Strong payoff": net revenue over the horizon of at least this many times the cost */
+/** "Strong payoff": expected net revenue over the horizon of at least this many times the cost */
 export const STRONG_PAYOFF_MULTIPLE = 5;
 export const SENSITIVITY_LIFTS = [2, 5, 10, 20] as const;
 
@@ -123,35 +128,73 @@ export function runtime(
   };
 }
 
+export interface RecommendedRuntime {
+  /** Time for the sample to fill at current traffic */
+  sampleDays: number;
+  sampleWeeks: number;
+  /** Recommended runtime: the sample runtime, never under MIN_RUNTIME_DAYS */
+  days: number;
+  weeks: number;
+  /** True when the sample fills before the minimum and the floor applies */
+  floored: boolean;
+}
+
+/** Recommended runtime is max(sample-size runtime, 14 days). */
+export function recommendedRuntime(
+  totalSample: number,
+  weeklyVisitors: number,
+  allocationPct = 100,
+): RecommendedRuntime {
+  const sample = runtime(totalSample, weeklyVisitors, allocationPct);
+  return {
+    sampleDays: sample.days,
+    sampleWeeks: sample.weeks,
+    days: Math.max(sample.days, MIN_RUNTIME_DAYS),
+    weeks: Math.max(sample.weeks, MIN_RUNTIME_DAYS / 7),
+    floored: sample.days < MIN_RUNTIME_DAYS,
+  };
+}
+
 /** Extra conversions per week once the winner is live on all traffic. */
 export function extraConversionsPerWeek(visitors: number, baselinePct: number, liftPct: number): number {
   return visitors * (baselinePct / 100) * (liftPct / 100);
 }
 
-/** Minimum relative lift (%) for extra revenue over the horizon to cover the cost. */
+/**
+ * Minimum relative lift (%) for expected extra revenue over the horizon to cover the cost:
+ * cost / (chance x baseline weekly revenue x horizon).
+ */
 export function breakEvenLift(
-  input: Pick<ExperimentInputs, "visitors" | "baseline" | "value" | "cost" | "horizon">,
+  input: Pick<ExperimentInputs, "visitors" | "baseline" | "value" | "cost" | "horizon" | "chance">,
 ): number {
-  const baselineRevenueOverHorizon =
-    input.visitors * (input.baseline / 100) * input.value * input.horizon;
-  if (!(baselineRevenueOverHorizon > 0)) return Number.POSITIVE_INFINITY;
-  return (input.cost / baselineRevenueOverHorizon) * 100;
+  const weighted =
+    (input.chance / 100) * input.visitors * (input.baseline / 100) * input.value * input.horizon;
+  if (!(weighted > 0)) return Number.POSITIVE_INFINITY;
+  return (input.cost / weighted) * 100;
+}
+
+/** Expected net revenue: chance x gross incremental revenue, minus the cost paid either way. */
+export function expectedNet(chancePct: number, grossRevenue: number, cost: number): number {
+  return (chancePct / 100) * grossRevenue - cost;
 }
 
 export function decideVerdict(args: {
   expectedLift: number;
   breakEvenLift: number;
+  /** Recommended runtime, weeks */
   runtimeWeeks: number;
-  /** Gross extra revenue over the horizon minus cost */
-  netRevenue: number;
+  /** Chance x gross extra revenue over the horizon, minus cost */
+  expectedNet: number;
   cost: number;
 }): { verdict: Verdict; reason: VerdictReason } {
   if (args.expectedLift > MAX_REALISTIC_LIFT) return { verdict: "KILL IT", reason: "unrealistic-lift" };
-  if (args.breakEvenLift > args.expectedLift) return { verdict: "KILL IT", reason: "cannot-pay-back" };
+  if (args.expectedNet < 0 || args.breakEvenLift > args.expectedLift) {
+    return { verdict: "KILL IT", reason: "cannot-pay-back" };
+  }
   if (args.runtimeWeeks > KILL_RUNTIME_WEEKS) return { verdict: "KILL IT", reason: "too-slow" };
   if (args.runtimeWeeks > BIGGER_RUNTIME_WEEKS) return { verdict: "GO BIGGER", reason: "slow-to-learn" };
   if (args.runtimeWeeks > SLOW_RUNTIME_WEEKS) {
-    return args.netRevenue < STRONG_PAYOFF_MULTIPLE * args.cost
+    return args.expectedNet < STRONG_PAYOFF_MULTIPLE * args.cost
       ? { verdict: "GO BIGGER", reason: "slow-thin-payoff" }
       : { verdict: "RUN IT", reason: "slow-but-worth-it" };
   }
@@ -190,8 +233,12 @@ export function liftForRuntime(input: RuntimeInputs, targetWeeks: number): numbe
 
 export interface SensitivityRow {
   lift: number;
+  /** Recommended runtime, floored at the minimum */
   runtimeDays: number;
   runtimeWeeks: number;
+  /** Days for the sample to fill, before the floor */
+  sampleDays: number;
+  floored: boolean;
   weeklyRevenue: number;
   /** True for the row at the user's own expected lift */
   yours: boolean;
@@ -202,8 +249,10 @@ export interface Levers {
   trafficFor4Weeks: number;
   liftFor2Weeks: number;
   liftFor4Weeks: number;
-  /** Most the experiment can cost and still break even at the expected lift */
+  /** Most the experiment can cost and still break even on expected value */
   maxCost: number;
+  /** Chance of winning (%) at which expected net is zero */
+  breakEvenChance: number;
   runtimeWeeksAtFullAllocation: number;
   runtimeWeeksWithTwoArms: number;
 }
@@ -211,24 +260,37 @@ export interface Levers {
 export interface Analysis {
   samplePerVariant: number;
   sampleTotal: number;
+  /** Time for the sample to fill at current traffic */
+  sampleRuntimeDays: number;
+  sampleRuntimeWeeks: number;
+  /** Recommended runtime: max(sample runtime, 14 days). Verdict and payback use this. */
   runtimeDays: number;
   runtimeWeeks: number;
+  runtimeFloored: boolean;
   extraConversionsPerWeek: number;
   extraRevenuePerWeek: number;
   extraConversionsOverHorizon: number;
   extraRevenueOverHorizon: number;
-  /** Gross extra revenue over the horizon minus cost */
+  /** If it wins: gross extra revenue over the horizon minus cost */
   netRevenueOverHorizon: number;
-  /** Net revenue divided by cost */
+  /** If it wins: net revenue divided by cost */
   roiMultiple: number;
-  /** Gross extra revenue divided by cost */
+  /** If it wins: gross extra revenue divided by cost */
   costRecoveryMultiple: number;
+  /** Chance x gross extra revenue over the horizon */
+  expectedRevenueOverHorizon: number;
+  /** Chance x gross extra revenue over the horizon, minus cost */
+  expectedNetRevenue: number;
+  /** Expected net divided by cost */
+  expectedRoiMultiple: number;
+  /** Expected gross divided by cost */
+  expectedCostRecoveryMultiple: number;
   breakEvenLift: number;
   /** Weeks of the win needed after shipping */
   paybackWeeks: number;
-  /** Runtime plus payback: weeks from test start until the cost is covered */
+  /** Recommended runtime plus payback: weeks from test start until the cost is covered, if it wins */
   paybackFromStartWeeks: number;
-  /** Net revenue over the horizon per week of runtime */
+  /** Expected net revenue over the horizon per week of recommended runtime */
   impactEfficiency: number;
   verdict: Verdict;
   reason: VerdictReason;
@@ -239,24 +301,26 @@ export interface Analysis {
 export function analyse(input: ExperimentInputs): Analysis {
   const samplePerVariant = sampleSizePerVariant(input.baseline, input.lift, input.confidence, input.power);
   const sampleTotal = samplePerVariant * input.variants;
-  const time = runtime(sampleTotal, input.visitors, input.allocation);
+  const time = recommendedRuntime(sampleTotal, input.visitors, input.allocation);
   const conversions = extraConversionsPerWeek(input.visitors, input.baseline, input.lift);
   const revenue = conversions * input.value;
   const gross = revenue * input.horizon;
   const net = gross - input.cost;
+  const expectedGross = (input.chance / 100) * gross;
+  const expected = expectedNet(input.chance, gross, input.cost);
   const needed = breakEvenLift(input);
   const paybackWeeks = revenue > 0 ? input.cost / revenue : Number.POSITIVE_INFINITY;
   const { verdict, reason } = decideVerdict({
     expectedLift: input.lift,
     breakEvenLift: needed,
     runtimeWeeks: time.weeks,
-    netRevenue: net,
+    expectedNet: expected,
     cost: input.cost,
   });
 
   const lifts = [...new Set<number>([...SENSITIVITY_LIFTS, input.lift])].sort((a, b) => a - b);
   const sensitivity = lifts.map((lift): SensitivityRow => {
-    const t = runtime(
+    const t = recommendedRuntime(
       sampleSizePerVariant(input.baseline, lift, input.confidence, input.power) * input.variants,
       input.visitors,
       input.allocation,
@@ -265,6 +329,8 @@ export function analyse(input: ExperimentInputs): Analysis {
       lift,
       runtimeDays: t.days,
       runtimeWeeks: t.weeks,
+      sampleDays: t.sampleDays,
+      floored: t.floored,
       weeklyRevenue: extraConversionsPerWeek(input.visitors, input.baseline, lift) * input.value,
       yours: lift === input.lift,
     };
@@ -273,8 +339,11 @@ export function analyse(input: ExperimentInputs): Analysis {
   return {
     samplePerVariant,
     sampleTotal,
+    sampleRuntimeDays: time.sampleDays,
+    sampleRuntimeWeeks: time.sampleWeeks,
     runtimeDays: time.days,
     runtimeWeeks: time.weeks,
+    runtimeFloored: time.floored,
     extraConversionsPerWeek: conversions,
     extraRevenuePerWeek: revenue,
     extraConversionsOverHorizon: conversions * input.horizon,
@@ -282,10 +351,14 @@ export function analyse(input: ExperimentInputs): Analysis {
     netRevenueOverHorizon: net,
     roiMultiple: input.cost > 0 ? net / input.cost : Number.POSITIVE_INFINITY,
     costRecoveryMultiple: input.cost > 0 ? gross / input.cost : Number.POSITIVE_INFINITY,
+    expectedRevenueOverHorizon: expectedGross,
+    expectedNetRevenue: expected,
+    expectedRoiMultiple: input.cost > 0 ? expected / input.cost : Number.POSITIVE_INFINITY,
+    expectedCostRecoveryMultiple: input.cost > 0 ? expectedGross / input.cost : Number.POSITIVE_INFINITY,
     breakEvenLift: needed,
     paybackWeeks,
     paybackFromStartWeeks: time.weeks + paybackWeeks,
-    impactEfficiency: time.weeks > 0 ? net / time.weeks : Number.NEGATIVE_INFINITY,
+    impactEfficiency: time.weeks > 0 ? expected / time.weeks : Number.NEGATIVE_INFINITY,
     verdict,
     reason,
     sensitivity,
@@ -294,9 +367,10 @@ export function analyse(input: ExperimentInputs): Analysis {
       trafficFor4Weeks: trafficForRuntime(input, 4),
       liftFor2Weeks: liftForRuntime(input, 2),
       liftFor4Weeks: liftForRuntime(input, 4),
-      maxCost: gross,
-      runtimeWeeksAtFullAllocation: runtime(sampleTotal, input.visitors, 100).weeks,
-      runtimeWeeksWithTwoArms: runtime(samplePerVariant * 2, input.visitors, input.allocation).weeks,
+      maxCost: expectedGross,
+      breakEvenChance: gross > 0 ? (input.cost / gross) * 100 : Number.POSITIVE_INFINITY,
+      runtimeWeeksAtFullAllocation: recommendedRuntime(sampleTotal, input.visitors, 100).weeks,
+      runtimeWeeksWithTwoArms: recommendedRuntime(samplePerVariant * 2, input.visitors, input.allocation).weeks,
     },
   };
 }

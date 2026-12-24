@@ -1,6 +1,8 @@
 /** Inputs, presets, URL parsing, formatting and copy for the planner. Client-safe. */
 import {
+  DEFAULT_CHANCE,
   KILL_RUNTIME_WEEKS,
+  MIN_RUNTIME_DAYS,
   MAX_REALISTIC_LIFT,
   analyse,
   type Analysis,
@@ -25,6 +27,7 @@ export const DEFAULT_INPUTS: PlannerInputs = {
   variants: 2,
   baseline: 4,
   lift: 15,
+  chance: DEFAULT_CHANCE,
   value: 300,
   cost: 4000,
   horizon: 12,
@@ -39,6 +42,7 @@ export type NumericKey =
   | "variants"
   | "baseline"
   | "lift"
+  | "chance"
   | "value"
   | "cost"
   | "horizon";
@@ -55,6 +59,7 @@ export const LIMITS: Record<NumericKey, Limit> = {
   variants: { min: 2, max: 5, decimals: 0 },
   baseline: { min: 0.1, max: 50, decimals: 1 },
   lift: { min: 1, max: 100, decimals: 1 },
+  chance: { min: 5, max: 90, decimals: 0 },
   value: { min: 1, max: 100_000, decimals: 0 },
   cost: { min: 100, max: 1_000_000, decimals: 0 },
   horizon: { min: 1, max: 52, decimals: 0 },
@@ -66,6 +71,7 @@ const NUMERIC_KEYS: readonly NumericKey[] = [
   "variants",
   "baseline",
   "lift",
+  "chance",
   "value",
   "cost",
   "horizon",
@@ -82,7 +88,8 @@ export interface Preset {
   inputs: Omit<PlannerInputs, "currency">;
 }
 
-const PRESET_BASE = { allocation: 100, variants: 2, power: 80 } as const;
+/** Presets keep the default chance of winning unless one sets its own. */
+const PRESET_BASE = { allocation: 100, variants: 2, power: 80, chance: DEFAULT_CHANCE } as const;
 
 export const PRESETS: readonly Preset[] = [
   {
@@ -101,7 +108,7 @@ export const PRESETS: readonly Preset[] = [
 
 /**
  * Reads shared-link query params. Unknown or invalid values are dropped and numbers are clamped,
- * so links made before allocation, variants and power existed still load with the defaults.
+ * so links made before allocation, variants, power and chance of winning existed still load with the defaults.
  */
 export function parseSearch(search: Record<string, unknown>): Partial<PlannerInputs> {
   const out: Partial<PlannerInputs> = {};
@@ -157,6 +164,17 @@ export function formatPercent(n: number): string {
   return `${formatNumber(n, decimals)}%`;
 }
 
+/** A converted conversion rate, always two decimals: 3% lifted by 8% reads as 3.24%. */
+export function formatRate(n: number): string {
+  if (!Number.isFinite(n)) return "n/a";
+  return `${new Intl.NumberFormat(LOCALE, { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(n)}%`;
+}
+
+/** The rate the baseline becomes at the expected lift. */
+export function liftedRate(inputs: Pick<PlannerInputs, "baseline" | "lift">): string {
+  return formatRate(inputs.baseline * (1 + inputs.lift / 100));
+}
+
 export function formatMultiple(n: number): string {
   if (!Number.isFinite(n)) return "n/a";
   return `${formatNumber(n, Math.abs(n) < 100 ? 1 : 0)}x`;
@@ -205,22 +223,27 @@ function speedLevers(inputs: PlannerInputs): string {
 
 export function verdictSentence(inputs: PlannerInputs, a: Analysis): string {
   const lift = formatPercent(inputs.lift);
+  const chance = withArticle(formatPercent(inputs.chance));
   const money = (n: number) => formatMoney(n, inputs.currency);
   switch (a.reason) {
     case "unrealistic-lift":
       return `A relative lift of ${lift} is a wish, not a forecast. Most tests land in single digits - plan on a number you could defend, then ask again.`;
     case "cannot-pay-back":
-      return `You need ${withArticle(formatPercent(a.breakEvenLift))} lift just to earn back ${money(inputs.cost)} in ${formatWeeks(inputs.horizon)}, and you are expecting ${lift}. It cannot pay back - put the budget somewhere that can.`;
+      return `At ${chance} chance of winning, you need ${withArticle(formatPercent(a.breakEvenLift))} lift just to earn back ${money(inputs.cost)} in ${formatWeeks(inputs.horizon)}, and you are expecting ${lift}. The expected return is negative - put the budget somewhere that can pay.`;
     case "too-slow":
       return `A trustworthy answer takes ${formatWeeks(a.runtimeWeeks)}. Anything past ${KILL_RUNTIME_WEEKS} weeks is a science project, not a test - this setup does not have the traffic for it.`;
     case "slow-to-learn":
-      return `It pays back, but ${formatWeeks(a.runtimeWeeks)} is too slow to learn from, whatever the upside. ${speedLevers(inputs)}`;
+      return `It pays back on expected value, but ${formatWeeks(a.runtimeWeeks)} is too slow to learn from, whatever the upside. ${speedLevers(inputs)}`;
     case "slow-thin-payoff":
-      return `${formatWeeks(a.runtimeWeeks)} of waiting for ${money(a.netRevenueOverHorizon)} net is a thin return on ${money(inputs.cost)}. Swing bigger: ${speedLevers(inputs).replace(/^./, (c) => c.toLowerCase())}`;
+      return `${formatWeeks(a.runtimeWeeks)} of waiting for ${money(a.expectedNetRevenue)} expected net at ${chance} chance of winning is a thin return on ${money(inputs.cost)}. Swing bigger: ${speedLevers(inputs).replace(/^./, (c) => c.toLowerCase())}`;
     case "slow-but-worth-it":
-      return `${formatWeeks(a.runtimeWeeks)} is slower than ideal, but ${money(a.netRevenueOverHorizon)} net on a ${money(inputs.cost)} bet is ${formatMultiple(a.roiMultiple)} your money. Worth the wait - run it.`;
+      return `${formatWeeks(a.runtimeWeeks)} is slower than ideal, but weighted for ${chance} chance of winning this still returns ${money(a.expectedNetRevenue)} net on a ${money(inputs.cost)} bet - ${formatMultiple(a.expectedRoiMultiple)} your money, on expected value. Worth the wait - run it.`;
     case "fast-and-pays":
-      return `Answer in ${formatDays(a.runtimeDays)}, break-even at ${withArticle(formatPercent(a.breakEvenLift))} lift, ${money(a.netRevenueOverHorizon)} net if it wins. Stop debating and ship it.`;
+      return `${
+        a.runtimeFloored
+          ? `Sample is in after ${formatDays(a.sampleRuntimeDays)}, so run the full ${MIN_RUNTIME_DAYS}`
+          : `Answer in ${formatDays(a.runtimeDays)}`
+      }, break-even at ${withArticle(formatPercent(a.breakEvenLift))} lift, ${money(a.expectedNetRevenue)} expected net at ${chance} chance of winning. Stop debating and run it.`;
   }
 }
 
@@ -241,6 +264,7 @@ export function leverAdvice(inputs: PlannerInputs, a: Analysis): LeverAdvice {
   const money = (n: number) => formatMoney(n, inputs.currency);
   const L = a.levers;
   const lift = formatPercent(inputs.lift);
+  const chance = formatPercent(inputs.chance);
 
   const traffic = (weeks: 2 | 4): LeverItem => {
     const needed = weeks === 2 ? L.trafficFor2Weeks : L.trafficFor4Weeks;
@@ -264,7 +288,7 @@ export function leverAdvice(inputs: PlannerInputs, a: Analysis): LeverAdvice {
   const maxCost: LeverItem = {
     label: "Maximum justifiable cost",
     value: money(L.maxCost),
-    note: `Break-even spend at ${withArticle(lift)} lift over ${formatWeeks(inputs.horizon)} - you plan ${money(inputs.cost)}`,
+    note: `Break-even spend at ${withArticle(lift)} lift and ${withArticle(chance)} chance of winning over ${formatWeeks(inputs.horizon)} - you plan ${money(inputs.cost)}`,
   };
   const free: LeverItem[] = [];
   if (inputs.allocation < 100) {
@@ -314,12 +338,12 @@ export function leverAdvice(inputs: PlannerInputs, a: Analysis): LeverAdvice {
       const sane = analyse({ ...inputs, lift: 20 });
       return {
         title: "What would make this a clear yes?",
-        headline: `Bring the lift down to ${MAX_REALISTIC_LIFT}% or less - a number you could defend in a review. At 20% this test takes ${formatWeeks(sane.runtimeWeeks)} and nets ${money(sane.netRevenueOverHorizon)}.`,
+        headline: `Bring the lift down to ${MAX_REALISTIC_LIFT}% or less - a number you could defend in a review. At 20% this test takes ${formatWeeks(sane.runtimeWeeks)} and returns ${money(sane.expectedNetRevenue)} expected net.`,
         items: [
           {
             label: "Same test at a 20% lift",
             value: sane.verdict,
-            note: `${formatWeeks(sane.runtimeWeeks)} runtime, ${money(sane.netRevenueOverHorizon)} net`,
+            note: `${formatWeeks(sane.runtimeWeeks)} runtime, ${money(sane.expectedNetRevenue)} expected net`,
           },
           maxCost,
         ],
@@ -328,13 +352,21 @@ export function leverAdvice(inputs: PlannerInputs, a: Analysis): LeverAdvice {
     case "cannot-pay-back":
       return {
         title: "What would make this a clear yes?",
-        headline: `Get the cost under ${money(L.maxCost)}, or find ${withArticle(formatPercent(a.breakEvenLift))} lift. Until one of those is true, this loses money.`,
+        headline: `Get the cost under ${money(L.maxCost)}, or find ${withArticle(formatPercent(a.breakEvenLift))} lift. Until one of those is true, the expected return is negative.`,
         items: [
           maxCost,
           {
             label: "Lift needed to break even",
             value: formatPercent(a.breakEvenLift),
-            note: `Over ${formatWeeks(inputs.horizon)} - you expect ${lift}`,
+            note: `At ${withArticle(chance)} chance of winning over ${formatWeeks(inputs.horizon)} - you expect ${lift}`,
+          },
+          {
+            label: "Chance of winning needed to break even",
+            value: L.breakEvenChance > 100 ? "n/a" : formatPercent(L.breakEvenChance),
+            note:
+              L.breakEvenChance > 100
+                ? "Even a certain win would not cover the cost"
+                : `At ${withArticle(lift)} lift - you put it at ${chance}`,
           },
         ],
       };
@@ -356,7 +388,9 @@ export function leverAdvice(inputs: PlannerInputs, a: Analysis): LeverAdvice {
       if (a.runtimeWeeks <= 2) {
         return {
           title: "What would make this faster?",
-          headline: `Nothing to fix. You get an answer in ${formatDays(a.runtimeDays)} and could spend up to ${money(L.maxCost)} before this stops paying back.`,
+          headline: a.runtimeFloored
+            ? `Nothing to fix. The sample is in after ${formatDays(a.sampleRuntimeDays)}, you run the ${MIN_RUNTIME_DAYS}-day minimum, and you could spend up to ${money(L.maxCost)} before the expected return goes negative.`
+            : `Nothing to fix. You get an answer in ${formatDays(a.runtimeDays)} and could spend up to ${money(L.maxCost)} before the expected return goes negative.`,
           items: [...free, maxCost],
         };
       }
@@ -371,11 +405,20 @@ export function leverAdvice(inputs: PlannerInputs, a: Analysis): LeverAdvice {
 /** Honest limitations, written against the current inputs. */
 export function assumptions(inputs: PlannerInputs): readonly (readonly [string, string])[] {
   const missed = 100 - inputs.power;
+  const chance = formatPercent(inputs.chance);
   return [
+    [
+      `Expected value at ${withArticle(chance)} chance of winning`,
+      `Most tests do not win. The headline money is the win multiplied by ${withArticle(chance)} chance of getting it, minus the cost, which you pay either way. It is the average over many tests like this one - this single test either wins or it does not. A losing test is counted as earning nothing, not as doing damage.`,
+    ],
+    [
+      `${MIN_RUNTIME_DAYS}-day minimum runtime`,
+      `Recommended runtime is the longer of the sample-size runtime and ${MIN_RUNTIME_DAYS} days. Even when the sample fills sooner, run two full weekly cycles so weekday and weekend behaviour are both covered. Verdict, payback and the comparison all use the recommended runtime.`,
+    ],
     [
       `${formatPercent(inputs.allocation)} of traffic enters the test`,
       inputs.allocation < 100
-        ? `Only ${formatNumber((inputs.visitors * inputs.allocation) / 100)} of ${formatNumber(inputs.visitors)} weekly visitors are in the experiment, so it runs longer. The rest see the page as it is today. Revenue is still counted on all traffic once the winner ships.`
+        ? `Only ${formatNumber((inputs.visitors * inputs.allocation) / 100)} of ${formatNumber(inputs.visitors)} weekly visitors are in the experiment, so it runs longer. The rest see the page as it is today. Revenue is still counted on all traffic once the winning variant goes live.`
         : "Every weekly visitor to the page is in the experiment. Hold some back and the runtime stretches in proportion.",
     ],
     [
@@ -403,8 +446,8 @@ export function assumptions(inputs: PlannerInputs): readonly (readonly [string, 
       "Every extra conversion is assumed to be worth the same as today's average.",
     ],
     [
-      "Payback starts when the winner ships",
-      "No revenue is counted during the test itself, and shipping is assumed to happen the day the test ends.",
+      "Payback starts when the test ends",
+      "No revenue is counted during the test itself. The winning variant is assumed to go live on all traffic the day the test ends.",
     ],
   ];
 }
@@ -413,6 +456,7 @@ export function assumptions(inputs: PlannerInputs): readonly (readonly [string, 
 export function buildBrief(inputs: PlannerInputs, a: Analysis, link: string): string {
   const money = (n: number) => formatMoney(n, inputs.currency);
   const horizon = formatWeeks(inputs.horizon);
+  const chance = formatPercent(inputs.chance);
   const lever = leverAdvice(inputs, a);
   return [
     "# Experiment brief - Worth It?",
@@ -425,7 +469,8 @@ export function buildBrief(inputs: PlannerInputs, a: Analysis, link: string): st
     `- Traffic entered into the experiment: ${formatPercent(inputs.allocation)}`,
     `- Variants: ${inputs.variants} arms including control, equal split`,
     `- Baseline conversion rate: ${formatPercent(inputs.baseline)}`,
-    `- Expected relative lift: ${formatPercent(inputs.lift)} (to ${formatPercent(inputs.baseline * (1 + inputs.lift / 100))})`,
+    `- Expected relative lift: ${formatPercent(inputs.lift)} (to ${liftedRate(inputs)})`,
+    `- Chance this test wins: ${chance}`,
     `- Value per conversion: ${money(inputs.value)}`,
     `- Experiment cost: ${money(inputs.cost)}`,
     `- Payback horizon: ${horizon}`,
@@ -433,19 +478,25 @@ export function buildBrief(inputs: PlannerInputs, a: Analysis, link: string): st
     "",
     "## Sample and runtime",
     `- Sample size: ${formatNumber(a.samplePerVariant)} per variant, ${formatNumber(a.sampleTotal)} total`,
-    `- Runtime: ${formatDays(a.runtimeDays)} (${formatWeeks(a.runtimeWeeks)})`,
+    a.runtimeFloored
+      ? `- Recommended runtime: ${formatDays(a.runtimeDays)} (${formatWeeks(a.runtimeWeeks)}) - sample reached in ${formatDays(a.sampleRuntimeDays)}, run ${MIN_RUNTIME_DAYS} days minimum to cover two full weekly cycles`
+      : `- Recommended runtime: ${formatDays(a.runtimeDays)} (${formatWeeks(a.runtimeWeeks)})`,
     "",
-    "## Financial impact (if the lift is real)",
-    `- Projected ROI over ${horizon}: ${formatMultiple(a.roiMultiple)} (${formatRoiPercent(a.roiMultiple)})`,
+    `## Financial impact (expected value at ${withArticle(chance)} chance of winning)`,
+    `- Expected ROI over ${horizon}: ${formatMultiple(a.expectedRoiMultiple)} (${formatRoiPercent(a.expectedRoiMultiple)})`,
+    `- Expected net revenue over ${horizon}: ${money(a.expectedNetRevenue)} (${chance} x ${money(a.extraRevenueOverHorizon)} gross, minus ${money(inputs.cost)} cost)`,
+    `- Expected cost recovery: ${formatMultiple(a.expectedCostRecoveryMultiple)} the cost`,
+    "",
+    "## If it wins",
+    `- ROI over ${horizon}: ${formatMultiple(a.roiMultiple)} (${formatRoiPercent(a.roiMultiple)})`,
     `- Net incremental revenue over ${horizon}: ${money(a.netRevenueOverHorizon)} (${money(a.extraRevenueOverHorizon)} gross minus ${money(inputs.cost)} cost)`,
-    `- Cost recovery: ${formatMultiple(a.costRecoveryMultiple)} the cost`,
-    `- Weekly revenue if shipped: ${money(a.extraRevenuePerWeek)}`,
+    `- Extra revenue per week once the winner is live: ${money(a.extraRevenuePerWeek)}`,
     "",
     "## Break-even",
-    `- Break-even relative lift: ${formatPercent(a.breakEvenLift)}`,
-    `- Payback after shipping: ${formatWeeks(a.paybackWeeks)} of the win`,
-    `- Payback from test start: ${formatWeeks(a.paybackFromStartWeeks)}, including the test`,
-    `- Maximum justifiable cost at the expected lift: ${money(a.levers.maxCost)}`,
+    `- Break-even relative lift at ${withArticle(chance)} chance of winning: ${formatPercent(a.breakEvenLift)}`,
+    `- Payback once the winner is live: ${formatWeeks(a.paybackWeeks)} of the win`,
+    `- Payback from test start: ${formatWeeks(a.paybackFromStartWeeks)}, including the test, if it wins`,
+    `- Maximum justifiable cost on expected value: ${money(a.levers.maxCost)}`,
     "",
     "## Biggest lever",
     lever.headline,

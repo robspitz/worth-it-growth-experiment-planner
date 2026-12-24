@@ -4,6 +4,7 @@ import {
   BIGGER_RUNTIME_WEEKS,
   KILL_RUNTIME_WEEKS,
   MAX_REALISTIC_LIFT,
+  MIN_RUNTIME_DAYS,
   SLOW_RUNTIME_WEEKS,
   analyse,
   type Verdict,
@@ -26,8 +27,10 @@ import {
   formatRoiPercent,
   formatWeeks,
   leverAdvice,
+  liftedRate,
   toQueryString,
   verdictSentence,
+  withArticle,
   type PlannerInputs,
 } from "@/lib/planner";
 import {
@@ -199,12 +202,15 @@ function Stat({
   label,
   value,
   note,
+  secondary,
   emphasis,
   size = "lg",
 }: {
   label: string;
   value: string;
   note: string;
+  /** Second line under the value, e.g. the "if it wins" figure */
+  secondary?: string;
   emphasis?: boolean;
   size?: "lg" | "md";
 }) {
@@ -218,6 +224,9 @@ function Stat({
       >
         {value}
       </dd>
+      {secondary ? (
+        <dd className="mt-2 font-mono text-sm leading-snug tabular-nums text-foreground">{secondary}</dd>
+      ) : null}
       <dd className="mt-2 font-mono text-xs leading-relaxed text-muted-foreground">{note}</dd>
     </div>
   );
@@ -248,6 +257,12 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
   const verdictKey = VERDICT_KEY[analysis.verdict];
   const horizon = formatWeeks(inputs.horizon);
   const entering = (inputs.visitors * inputs.allocation) / 100;
+  const chance = formatPercent(inputs.chance);
+  const lifted = liftedRate(inputs);
+  /** Until a number changes, the verdict on screen is the built-in example. */
+  const isExample = (Object.keys(DEFAULT_INPUTS) as (keyof PlannerInputs)[]).every(
+    (k) => k === "currency" || inputs[k] === DEFAULT_INPUTS[k],
+  );
 
   /* URL follows the form */
   const firstRun = useRef(true);
@@ -321,7 +336,7 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
         aria-hidden
         tabIndex={-1}
         data-testid="verdict-bar"
-        className={`fixed inset-x-0 top-0 z-30 border-b-2 border-signal bg-background/95 backdrop-blur-sm transition-transform duration-200 ${
+        className={`fixed inset-x-0 top-0 z-30 border-b-2 border-signal bg-background/95 pt-[env(safe-area-inset-top)] backdrop-blur-sm transition-transform duration-200 ${
           stampVisible ? "-translate-y-full" : "translate-y-0"
         }`}
       >
@@ -332,7 +347,7 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
           <span className="min-w-0 text-right font-mono text-xs leading-tight text-muted-foreground">
             {formatDays(analysis.runtimeDays)} to run
             <span className="block sm:inline">
-              <span className="hidden sm:inline"> - </span>net {money(analysis.netRevenueOverHorizon)}
+              <span className="hidden sm:inline"> - </span>expected net {money(analysis.expectedNetRevenue)}
             </span>
           </span>
         </span>
@@ -363,13 +378,51 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
           </p>
         </header>
 
-        <main className="mt-10 grid gap-x-14 gap-y-12 pb-16 lg:mt-14 lg:grid-cols-12 lg:grid-rows-[auto_1fr]">
-          {/* ---------- Verdict and money: first on phones, top right on desktop ---------- */}
-          <div className="@container min-w-0 space-y-12 lg:col-span-7 lg:col-start-6 lg:row-start-1">
+        <main className="mt-10 grid gap-x-14 gap-y-10 pb-16 lg:mt-14 lg:grid-cols-12 lg:grid-rows-[auto_auto_1fr]">
+          {/* ---------- Presets: first on phones, top left on desktop ---------- */}
+          <div className="min-w-0 lg:col-span-5 lg:col-start-1 lg:row-start-1">
+            <p id="presets-label" className="font-mono text-[0.7rem] uppercase tracking-widest text-muted-foreground">
+              Start from a preset - or enter your own numbers
+            </p>
+            <div role="group" aria-labelledby="presets-label" className="mt-3 flex flex-wrap gap-2">
+              {PRESETS.map((preset) => {
+                  const active = activePreset === preset;
+                  return (
+                    <button
+                      key={preset.name}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setInputs((prev) => ({ ...preset.inputs, currency: prev.currency }))}
+                      className={`h-10 border px-3.5 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-signal ${
+                        active
+                          ? "border-signal bg-signal text-signal-foreground"
+                          : "border-input hover:border-signal hover:text-signal"
+                      }`}
+                    >
+                      {preset.name}
+                    </button>
+                  );
+                })}
+            </div>
+          </div>
+
+          {/* ---------- Verdict and money: after the presets on phones, top right on desktop ---------- */}
+          <div className="@container min-w-0 space-y-12 lg:col-span-7 lg:col-start-6 lg:row-span-2 lg:row-start-1">
             <section id="verdict" aria-labelledby="verdict-heading" className="scroll-mt-20">
-              <h2 id="verdict-heading" className="font-mono text-[0.7rem] uppercase tracking-widest text-muted-foreground">
-                The verdict
-              </h2>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+                <h2 id="verdict-heading" className="font-mono text-[0.7rem] uppercase tracking-widest text-muted-foreground">
+                  The verdict
+                </h2>
+                {isExample ? (
+                  <p
+                    data-testid="example-label"
+                    className="border border-signal px-2 py-1 font-mono text-[0.7rem] uppercase tracking-widest text-signal"
+                  >
+                    Example - enter your numbers <span className="lg:hidden">below</span>
+                    <span className="hidden lg:inline">on the left</span>
+                  </p>
+                ) : null}
+              </div>
               <div role="status" aria-live="polite" aria-atomic="true">
                 <div className="mt-5 flex justify-start pl-1">
                   <p
@@ -435,35 +488,39 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
                   The money
                 </h2>
                 <p className="font-mono text-xs text-muted-foreground sm:ml-auto">
-                  Over {horizon}, if the {formatPercent(inputs.lift)} lift is real
+                  Expected over {horizon}, at {withArticle(chance)} chance of winning
                 </p>
               </div>
               <dl className="mt-1 grid grid-cols-2 gap-x-8 [&>div:nth-last-child(-n+2)]:border-b-0">
                 <Stat
-                  label="Projected ROI"
-                  value={formatMultiple(analysis.roiMultiple)}
+                  label="Expected ROI"
+                  value={formatMultiple(analysis.expectedRoiMultiple)}
                   emphasis
-                  note={`${formatRoiPercent(analysis.roiMultiple)} return - net revenue divided by cost`}
+                  secondary={`If it wins: ${formatMultiple(analysis.roiMultiple)}`}
+                  note={`${formatRoiPercent(analysis.expectedRoiMultiple)} return - expected net divided by cost`}
                 />
                 <Stat
-                  label="Net incremental revenue"
-                  value={money(analysis.netRevenueOverHorizon)}
+                  label="Expected net revenue"
+                  value={money(analysis.expectedNetRevenue)}
                   emphasis
-                  note={`${money(analysis.extraRevenueOverHorizon)} gross minus ${money(inputs.cost)} cost`}
+                  secondary={`If it wins: ${money(analysis.netRevenueOverHorizon)}`}
+                  note={`${chance} chance x ${money(analysis.extraRevenueOverHorizon)} gross, minus ${money(inputs.cost)} cost`}
                 />
                 <Stat
-                  label="Cost recovery"
-                  value={formatMultiple(analysis.costRecoveryMultiple)}
+                  label="Expected cost recovery"
+                  value={formatMultiple(analysis.expectedCostRecoveryMultiple)}
+                  secondary={`If it wins: ${formatMultiple(analysis.costRecoveryMultiple)}`}
                   note={
-                    analysis.costRecoveryMultiple >= 1
-                      ? `The win pays for the test ${formatMultiple(analysis.costRecoveryMultiple).replace("x", "")} times over`
-                      : "The win does not cover the cost of the test"
+                    analysis.expectedCostRecoveryMultiple >= 1
+                      ? `Chance-weighted revenue covers the cost ${formatMultiple(analysis.expectedCostRecoveryMultiple).replace("x", "")} times over`
+                      : "Chance-weighted revenue does not cover the cost"
                   }
                 />
                 <Stat
-                  label="Weekly revenue if shipped"
+                  label="Weekly revenue if it wins"
                   value={money(analysis.extraRevenuePerWeek)}
-                  note="Extra per week once the winner is live on all traffic"
+                  secondary={`Expected: ${money(Math.round((analysis.extraRevenuePerWeek * inputs.chance) / 100))}`}
+                  note="Extra per week once the winning variant is live on all traffic"
                 />
               </dl>
             </section>
@@ -472,7 +529,7 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
           {/* ---------- Inputs ---------- */}
           <section
             aria-labelledby="inputs-heading"
-            className="min-w-0 lg:col-span-5 lg:col-start-1 lg:row-span-2 lg:row-start-1"
+            className="min-w-0 lg:col-span-5 lg:col-start-1 lg:row-span-2 lg:row-start-2"
           >
             <div className="flex items-baseline justify-between gap-4 border-t-2 border-foreground pt-3">
               <h2 id="inputs-heading" className="font-display text-2xl uppercase tracking-wide">
@@ -487,27 +544,7 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
                 Reset
               </button>
             </div>
-
-            <div role="group" aria-label="Presets" className="mt-4 flex flex-wrap gap-2 pb-5">
-              {PRESETS.map((preset) => {
-                const active = activePreset === preset;
-                return (
-                  <button
-                    key={preset.name}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => setInputs((prev) => ({ ...preset.inputs, currency: prev.currency }))}
-                    className={`h-10 border px-3.5 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-signal ${
-                      active
-                        ? "border-signal bg-signal text-signal-foreground"
-                        : "border-input hover:border-signal hover:text-signal"
-                    }`}
-                  >
-                    {preset.name}
-                  </button>
-                );
-              })}
-            </div>
+            <div className="h-4" />
 
             <SliderField
               label="Weekly visitors to the page being tested"
@@ -554,13 +591,23 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
             />
             <SliderField
               label="Expected relative lift"
-              hint={`Relative, not points: ${formatPercent(inputs.baseline)} becomes ${formatPercent(inputs.baseline * (1 + inputs.lift / 100))}.`}
+              hint={`Relative, not points: ${formatPercent(inputs.baseline)} becomes ${lifted}.`}
               value={inputs.lift}
               limit={LIMITS.lift}
               step={0.5}
               suffix="%"
               valueText={formatPercent(inputs.lift)}
               onChange={(v) => set("lift", v)}
+            />
+            <SliderField
+              label="Chance this test wins"
+              hint="Most tests do not win. Be honest - 10-30% is normal."
+              value={inputs.chance}
+              limit={LIMITS.chance}
+              step={5}
+              suffix="%"
+              valueText={chance}
+              onChange={(v) => set("chance", v)}
             />
             <SliderField
               label="Revenue or LTV per conversion"
@@ -624,7 +671,7 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
           </section>
 
           {/* ---------- Detail ---------- */}
-          <div className="min-w-0 space-y-14 lg:col-span-7 lg:col-start-6 lg:row-start-2">
+          <div className="min-w-0 space-y-14 lg:col-span-7 lg:col-start-6 lg:row-start-3">
             <section aria-labelledby="lever-heading" className="border border-input px-5 py-5 sm:px-7">
               <h2 id="lever-heading" className="font-mono text-[0.7rem] uppercase tracking-widest text-signal">
                 {lever.title}
@@ -658,7 +705,7 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
                 <Stat
                   label="Sample per variant"
                   value={formatNumber(analysis.samplePerVariant)}
-                  note={`Visitors needed in each arm to detect ${formatPercent(inputs.baseline)} to ${formatPercent(inputs.baseline * (1 + inputs.lift / 100))}`}
+                  note={`Visitors needed in each arm to detect ${formatPercent(inputs.baseline)} to ${lifted}`}
                 />
                 <Stat
                   label="Total sample"
@@ -669,7 +716,11 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
                   label="Runtime in days"
                   value={formatNumber(analysis.runtimeDays)}
                   emphasis
-                  note={`At ${formatNumber(entering)} visitors entering per week`}
+                  note={
+                    analysis.runtimeFloored
+                      ? `Sample reached in ${formatDays(analysis.sampleRuntimeDays)} - run ${MIN_RUNTIME_DAYS} days minimum to cover two full weekly cycles (weekday and weekend behaviour).`
+                      : `At ${formatNumber(entering)} visitors entering per week`
+                  }
                 />
                 <Stat
                   label="Runtime in weeks"
@@ -685,7 +736,7 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
                 id="lift-heading"
                 index="03"
                 title="If the lift is real"
-                note={`${formatPercent(inputs.lift)} relative lift, shipped to all traffic`}
+                note={`${formatPercent(inputs.lift)} relative lift, winner live on all traffic`}
               />
               <dl className="grid grid-cols-2 gap-x-8">
                 <Stat
@@ -726,25 +777,25 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
                   size="md"
                   note={
                     headroom >= 1
-                      ? `You expect ${formatPercent(inputs.lift)} - ${formatMultiple(headroom)} the lift you need`
-                      : `You expect ${formatPercent(inputs.lift)} - short of what you need`
+                      ? `At ${withArticle(chance)} chance of winning. You expect ${formatPercent(inputs.lift)} - ${formatMultiple(headroom)} the lift you need`
+                      : `At ${withArticle(chance)} chance of winning. You expect ${formatPercent(inputs.lift)} - short of what you need`
                   }
                 />
                 <Stat
                   label="Maximum justifiable cost"
                   value={money(analysis.levers.maxCost)}
                   size="md"
-                  note={`Spend more than this and your ${formatPercent(inputs.lift)} lift cannot pay it back in ${horizon}`}
+                  note={`Spend more than this and the expected return over ${horizon} goes negative`}
                 />
                 <Stat
-                  label="Payback after shipping"
+                  label="Payback once the winner is live"
                   value={formatWeeks(analysis.paybackWeeks)}
                   emphasis
                   size="md"
                   note={
                     analysis.paybackWeeks < 2
-                      ? `Of the win needed to cover the cost - about ${formatDays(Math.ceil(analysis.paybackWeeks * 7))}`
-                      : "Of the win needed to cover the cost"
+                      ? `Of the win needed to cover the cost, if it wins - about ${formatDays(Math.ceil(analysis.paybackWeeks * 7))}`
+                      : "Of the win needed to cover the cost, if it wins"
                   }
                 />
                 <Stat
@@ -752,7 +803,7 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
                   value={formatWeeks(analysis.paybackFromStartWeeks)}
                   emphasis
                   size="md"
-                  note={`About ${formatWeeks(Math.ceil(analysis.paybackFromStartWeeks))} from today, including the ${formatWeeks(analysis.runtimeWeeks).replace(/s$/, "")} test`}
+                  note={`About ${formatWeeks(Math.ceil(analysis.paybackFromStartWeeks))} from today, including the ${formatWeeks(analysis.runtimeWeeks).replace(/s$/, "")} test, if it wins`}
                 />
               </dl>
             </section>
@@ -800,8 +851,13 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
                           }
                         >
                           {formatWeeks(row.runtimeWeeks)}
+                          {row.floored ? " *" : ""}
                         </span>
-                        <span className="block text-xs text-muted-foreground">{formatDays(row.runtimeDays)}</span>
+                        <span className="block text-xs text-muted-foreground">
+                          {row.floored
+                            ? `${MIN_RUNTIME_DAYS} days min - sample in ${formatDays(row.sampleDays)}`
+                            : formatDays(row.runtimeDays)}
+                        </span>
                       </td>
                       <td className="py-4 pr-3 align-middle">
                         <span className="font-mono text-sm tabular-nums sm:text-base">{money(row.weeklyRevenue)}</span>
@@ -818,6 +874,10 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
               <p className="mt-3 font-mono text-xs text-muted-foreground">
                 Struck-through runtimes are past {KILL_RUNTIME_WEEKS} weeks. Small lifts are cheap to promise and
                 expensive to prove.
+              </p>
+              <p className="mt-2 font-mono text-xs text-muted-foreground">
+                * Runtimes are floored at {MIN_RUNTIME_DAYS} days. Where the sample fills sooner, the test still runs
+                two full weekly cycles to cover weekday and weekend behaviour.
               </p>
             </section>
 
@@ -838,8 +898,8 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
                 ) : (
                   <>
                     <p className="py-3 font-mono text-xs text-muted-foreground">
-                      Ranked by net revenue over the horizon per week of runtime - the most money for the least
-                      waiting comes first.
+                      Ranked by expected net revenue per week of runtime - the most chance-weighted money for
+                      the least waiting comes first.
                     </p>
                     <ol>
                       {ranked.map((s) => {
@@ -872,10 +932,10 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
                               {(
                                 [
                                   ["Runtime", formatWeeks(s.analysis.runtimeWeeks)],
-                                  ["Net revenue", cash(s.analysis.netRevenueOverHorizon)],
-                                  ["ROI", formatMultiple(s.analysis.roiMultiple)],
+                                  ["Expected net", cash(s.analysis.expectedNetRevenue)],
+                                  ["Expected ROI", formatMultiple(s.analysis.expectedRoiMultiple)],
                                   ["Break-even lift", formatPercent(s.analysis.breakEvenLift)],
-                                  ["Net per test week", cash(Math.round(s.analysis.impactEfficiency))],
+                                  ["Expected net per test week", cash(Math.round(s.analysis.impactEfficiency))],
                                 ] as const
                               ).map(([label, value]) => (
                                 <div key={label} className="min-w-0">
@@ -945,7 +1005,7 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
           </div>
         </main>
 
-        <footer className="border-t border-border pb-24 pt-8 text-sm text-muted-foreground sm:pb-10">
+        <footer className="border-t border-border pb-[calc(8rem+env(safe-area-inset-bottom))] pt-8 text-sm text-muted-foreground sm:pb-24">
           <p>
             Built by{" "}
             <a

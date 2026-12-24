@@ -3,6 +3,8 @@ import {
   analyse,
   breakEvenLift,
   decideVerdict,
+  expectedNet,
+  recommendedRuntime,
   inverseNormalCdf,
   liftForRuntime,
   runtime,
@@ -13,8 +15,11 @@ import {
 import {
   DEFAULT_INPUTS,
   PRESETS,
+  assumptions,
   buildBrief,
+  formatRate,
   leverAdvice,
+  liftedRate,
   parseSearch,
   toQueryString,
   verdictSentence,
@@ -82,6 +87,38 @@ describe("runtime", () => {
   });
 });
 
+describe("runtime floor", () => {
+  it("recommended runtime is max(sample runtime, 14 days)", () => {
+    expect(recommendedRuntime(8000, 14000)).toEqual({ sampleDays: 4, sampleWeeks: 8000 / 14000, days: 14, weeks: 2, floored: true });
+    expect(recommendedRuntime(14000, 7000)).toEqual({ sampleDays: 14, sampleWeeks: 2, days: 14, weeks: 2, floored: false });
+    expect(recommendedRuntime(35886, 8000)).toEqual({ sampleDays: 32, sampleWeeks: 35886 / 8000, days: 32, weeks: 35886 / 8000, floored: false });
+  });
+  it("a fast test shows both the sample runtime and the 14-day recommendation", () => {
+    const fast = analyse({ ...defaults, visitors: 80000 });
+    expect(fast.sampleRuntimeDays).toBe(4);
+    expect(fast.runtimeDays).toBe(14);
+    expect(fast.runtimeWeeks).toBe(2);
+    expect(fast.runtimeFloored).toBe(true);
+  });
+  it("payback from test start uses the recommended runtime", () => {
+    const fast = analyse({ ...defaults, visitors: 80000 });
+    expect(fast.paybackFromStartWeeks).toBeCloseTo(2 + 4000 / 144000, 9);
+  });
+  it("sensitivity runtimes are floored at 14 days too", () => {
+    const rows = analyse({ ...defaults, visitors: 80000 }).sensitivity;
+    expect(rows.every((r) => r.runtimeDays >= 14 && r.runtimeWeeks >= 2)).toBe(true);
+    const twenty = rows.find((r) => r.lift === 20);
+    expect(twenty).toMatchObject({ runtimeDays: 14, runtimeWeeks: 2, floored: true });
+    expect(twenty?.sampleDays).toBeLessThan(14);
+    expect(rows.find((r) => r.lift === 2)?.floored).toBe(false);
+  });
+  it("the unfloored defaults are unchanged", () => {
+    const a = analyse(defaults);
+    expect(a.runtimeFloored).toBe(false);
+    expect(a.runtimeDays).toBe(a.sampleRuntimeDays);
+  });
+});
+
 describe("variants", () => {
   it("keeps sample per variant, scales total sample and runtime with the number of arms", () => {
     const two = analyse(defaults);
@@ -94,13 +131,18 @@ describe("variants", () => {
 });
 
 describe("breakEvenLift", () => {
-  it("is cost divided by baseline revenue over the horizon", () => {
-    // 8,000 x 4% x 300 x 12 weeks = 1,152,000 baseline revenue; 4,000 / 1,152,000 = 0.347%
-    expect(breakEvenLift(defaults)).toBeCloseTo(0.3472, 4);
+  it("is cost divided by (chance x baseline revenue over the horizon)", () => {
+    // 8,000 x 4% x 300 x 12 weeks = 1,152,000 baseline revenue; 4,000 / (20% x 1,152,000) = 1.736%
+    expect(breakEvenLift(defaults)).toBeCloseTo(1.7361, 4);
+    // A certain win needs only 4,000 / 1,152,000 = 0.347%
+    expect(breakEvenLift({ ...defaults, chance: 100 })).toBeCloseTo(0.3472, 4);
+    expect(breakEvenLift({ ...defaults, chance: 10 })).toBeCloseTo(3.4722, 4);
   });
-  it("at exactly the break-even lift, revenue over the horizon equals the cost", () => {
+  it("at exactly the break-even lift, expected revenue over the horizon equals the cost", () => {
     const lift = breakEvenLift(defaults);
-    expect(analyse({ ...defaults, lift }).extraRevenueOverHorizon).toBeCloseTo(defaults.cost, 6);
+    const a = analyse({ ...defaults, lift });
+    expect(a.expectedRevenueOverHorizon).toBeCloseTo(defaults.cost, 6);
+    expect(a.expectedNetRevenue).toBeCloseTo(0, 6);
   });
 });
 
@@ -118,6 +160,19 @@ describe("financial impact", () => {
     expect(a.roiMultiple).toBeCloseTo(42.2, 9);
     expect(a.costRecoveryMultiple).toBeCloseTo(43.2, 9);
   });
+  it("expected value at the 20% default: 20% x 172,800 - 4,000 = 30,560 net, 7.64x ROI", () => {
+    expect(DEFAULT_INPUTS.chance).toBe(20);
+    expect(expectedNet(20, 172800, 4000)).toBeCloseTo(30560, 6);
+    expect(a.expectedRevenueOverHorizon).toBeCloseTo(34560, 6);
+    expect(a.expectedNetRevenue).toBeCloseTo(30560, 6);
+    expect(a.expectedRoiMultiple).toBeCloseTo(7.64, 9);
+    expect(a.expectedCostRecoveryMultiple).toBeCloseTo(8.64, 9);
+  });
+  it("expected net scales with the chance of winning and goes negative when the chance is too low", () => {
+    expect(analyse({ ...defaults, chance: 50 }).expectedNetRevenue).toBeCloseTo(82400, 6);
+    // Ecommerce-style thin win: 5% x 28,800 gross = 1,440, minus 4,000
+    expect(analyse({ ...defaults, value: 50, chance: 5 }).expectedNetRevenue).toBeCloseTo(-2560, 6);
+  });
   it("ROI is negative when the win cannot cover the cost", () => {
     const loss = analyse({ ...defaults, value: 5 });
     expect(loss.netRevenueOverHorizon).toBeCloseTo(2880 - 4000, 6);
@@ -127,8 +182,10 @@ describe("financial impact", () => {
     expect(a.paybackWeeks).toBeCloseTo(4000 / 14400, 9);
     expect(a.paybackFromStartWeeks).toBeCloseTo(35886 / 8000 + 4000 / 14400, 9);
   });
-  it("impact efficiency is net revenue per week of runtime", () => {
-    expect(a.impactEfficiency).toBeCloseTo(168800 / (35886 / 8000), 6);
+  it("impact efficiency is expected net revenue per week of recommended runtime", () => {
+    expect(a.impactEfficiency).toBeCloseTo(30560 / (35886 / 8000), 6);
+    const fast = analyse({ ...defaults, visitors: 80000 });
+    expect(fast.impactEfficiency).toBeCloseTo(fast.expectedNetRevenue / 2, 6);
   });
 });
 
@@ -146,23 +203,23 @@ describe("sensitivity", () => {
 });
 
 describe("decideVerdict", () => {
-  const base = { expectedLift: 15, breakEvenLift: 1, runtimeWeeks: 2, netRevenue: 100_000, cost: 4000 };
+  const base = { expectedLift: 15, breakEvenLift: 1, runtimeWeeks: 2, expectedNet: 100_000, cost: 4000 };
   it("RUN IT when it pays back and finishes within 4 weeks, whatever the payoff multiple", () => {
     expect(decideVerdict(base)).toEqual({ verdict: "RUN IT", reason: "fast-and-pays" });
-    expect(decideVerdict({ ...base, runtimeWeeks: 4, netRevenue: 1000 }).verdict).toBe("RUN IT");
+    expect(decideVerdict({ ...base, runtimeWeeks: 4, expectedNet: 1000 }).verdict).toBe("RUN IT");
   });
-  it("RUN IT between 4 and 6 weeks when net revenue is at least 5x cost", () => {
+  it("RUN IT between 4 and 6 weeks when expected net revenue is at least 5x cost", () => {
     expect(decideVerdict({ ...base, runtimeWeeks: 4.5 })).toEqual({ verdict: "RUN IT", reason: "slow-but-worth-it" });
-    expect(decideVerdict({ ...base, runtimeWeeks: 6, netRevenue: 20_000 }).verdict).toBe("RUN IT");
+    expect(decideVerdict({ ...base, runtimeWeeks: 6, expectedNet: 20_000 }).verdict).toBe("RUN IT");
   });
-  it("GO BIGGER between 4 and 6 weeks when net revenue is less than 5x cost", () => {
-    expect(decideVerdict({ ...base, runtimeWeeks: 4.5, netRevenue: 19_999 })).toEqual({
+  it("GO BIGGER between 4 and 6 weeks when expected net revenue is less than 5x cost", () => {
+    expect(decideVerdict({ ...base, runtimeWeeks: 4.5, expectedNet: 19_999 })).toEqual({
       verdict: "GO BIGGER",
       reason: "slow-thin-payoff",
     });
   });
   it("GO BIGGER over 6 weeks however big the payoff", () => {
-    expect(decideVerdict({ ...base, runtimeWeeks: 6.1, netRevenue: 10_000_000 })).toEqual({
+    expect(decideVerdict({ ...base, runtimeWeeks: 6.1, expectedNet: 10_000_000 })).toEqual({
       verdict: "GO BIGGER",
       reason: "slow-to-learn",
     });
@@ -170,6 +227,24 @@ describe("decideVerdict", () => {
   });
   it("KILL IT when break-even lift is higher than the expected lift", () => {
     expect(decideVerdict({ ...base, breakEvenLift: 15.1 })).toEqual({ verdict: "KILL IT", reason: "cannot-pay-back" });
+  });
+  it("KILL IT when expected net is negative", () => {
+    expect(decideVerdict({ ...base, expectedNet: -1 })).toEqual({ verdict: "KILL IT", reason: "cannot-pay-back" });
+    expect(decideVerdict({ ...base, expectedNet: 0 }).verdict).toBe("RUN IT");
+  });
+  it("uses expected net, not the if-it-wins net: a win worth 3.3x the cost is killed at a 20% chance", () => {
+    // If it wins: 17,280 gross on a 4,000 cost. Expected: 20% x 17,280 - 4,000 = -544.
+    const a = analyse({ ...defaults, value: 30 });
+    expect(a.netRevenueOverHorizon).toBeCloseTo(13280, 6);
+    expect(a.expectedNetRevenue).toBeCloseTo(-544, 6);
+    expect(a.verdict).toBe("KILL IT");
+    expect(a.reason).toBe("cannot-pay-back");
+    expect(analyse({ ...defaults, value: 30, chance: 30 }).verdict).not.toBe("KILL IT");
+  });
+  it("weighs the payoff on expected net: 4.5 weeks is RUN IT at 20% but GO BIGGER at 10%", () => {
+    // 10% x 172,800 - 4,000 = 13,280, under 5 x 4,000
+    expect(analyse({ ...defaults, chance: 10 }).reason).toBe("slow-thin-payoff");
+    expect(analyse({ ...defaults, chance: 20 }).reason).toBe("slow-but-worth-it");
   });
   it("KILL IT when the expected lift is above 50%", () => {
     expect(decideVerdict({ ...base, expectedLift: 51 })).toEqual({ verdict: "KILL IT", reason: "unrealistic-lift" });
@@ -182,7 +257,11 @@ describe("decideVerdict", () => {
     const a = analyse(defaults);
     expect(a.verdict).toBe("RUN IT");
     expect(a.reason).toBe("slow-but-worth-it");
-    expect(verdictSentence(DEFAULT_INPUTS, a)).toContain("4.5 weeks");
+    const sentence = verdictSentence(DEFAULT_INPUTS, a);
+    expect(sentence).toContain("4.5 weeks");
+    expect(sentence).toContain("20% chance of winning");
+    expect(sentence).toContain("7.6x");
+    expect(sentence).toContain("€30,560");
   });
   it("the three presets land on three different verdicts", () => {
     expect(PRESETS.map((p) => analyse(p.inputs).verdict)).toEqual(["GO BIGGER", "RUN IT", "KILL IT"]);
@@ -207,9 +286,12 @@ describe("biggest lever", () => {
   it("lift needed is infinite when no lift can finish in time", () => {
     expect(liftForRuntime({ ...defaults, visitors: 100, allocation: 5, variants: 5, baseline: 50 }, 2)).toBe(Number.POSITIVE_INFINITY);
   });
-  it("maximum justifiable cost is the gross revenue over the horizon at the expected lift", () => {
-    expect(analyse(defaults).levers.maxCost).toBeCloseTo(172800, 6);
-    expect(analyse({ ...defaults, cost: 172800 }).netRevenueOverHorizon).toBeCloseTo(0, 6);
+  it("maximum justifiable cost is the expected revenue over the horizon", () => {
+    expect(analyse(defaults).levers.maxCost).toBeCloseTo(34560, 6);
+    expect(analyse({ ...defaults, cost: 34560 }).expectedNetRevenue).toBeCloseTo(0, 6);
+  });
+  it("break-even chance is cost divided by the gross win", () => {
+    expect(analyse(defaults).levers.breakEvenChance).toBeCloseTo((4000 / 172800) * 100, 9);
   });
   it("reports the runtime the free levers would give", () => {
     const a = analyse({ ...defaults, allocation: 50, variants: 4 });
@@ -238,14 +320,49 @@ describe("copy only names levers that exist", () => {
     if (!preset) throw new Error("missing preset");
     const inputs: PlannerInputs = { ...preset.inputs, currency: "EUR" };
     const advice = leverAdvice(inputs, analyse(inputs));
-    expect(advice.headline).toContain("€2,880");
-    expect(advice.items.map((i) => i.label)).toEqual(["Maximum justifiable cost", "Lift needed to break even"]);
+    // 2,880 gross if it wins, 20% chance: 576 is the most this test can cost
+    expect(advice.headline).toContain("€576");
+    expect(advice.items.map((i) => i.label)).toEqual([
+      "Maximum justifiable cost",
+      "Lift needed to break even",
+      "Chance of winning needed to break even",
+    ]);
   });
   it("reads properly whatever the number: an 8% lift, a 15% lift, ROI percent uncapped", () => {
     const eight: PlannerInputs = { ...DEFAULT_INPUTS, visitors: 60000, lift: 8 };
     const brief = buildBrief(eight, analyse(eight), "link");
     expect(brief).not.toMatch(/\ba 8%/);
-    expect(buildBrief(DEFAULT_INPUTS, analyse(DEFAULT_INPUTS), "link")).toContain("42.2x (4,220%)");
+    const defaultBrief = buildBrief(DEFAULT_INPUTS, analyse(DEFAULT_INPUTS), "link");
+    expect(defaultBrief).toContain("42.2x (4,220%)");
+    expect(defaultBrief).toContain("Expected ROI over 12 weeks: 7.6x (764%)");
+    expect(defaultBrief).toContain("Chance this test wins: 20%");
+    expect(defaultBrief).toContain("Expected net revenue over 12 weeks: €30,560");
+  });
+  it("never tells anyone to skip the test and launch", () => {
+    const scenarios: PlannerInputs[] = [
+      DEFAULT_INPUTS,
+      { ...DEFAULT_INPUTS, visitors: 80000 },
+      { ...DEFAULT_INPUTS, visitors: 4000 },
+      { ...DEFAULT_INPUTS, value: 5 },
+      { ...DEFAULT_INPUTS, lift: 60 },
+    ];
+    for (const inputs of scenarios) {
+      const a = analyse(inputs);
+      const copy = [verdictSentence(inputs, a), leverAdvice(inputs, a).headline, buildBrief(inputs, a, "link")].join(" ");
+      expect(copy).not.toMatch(/\bship/i);
+    }
+    const fast: PlannerInputs = { ...DEFAULT_INPUTS, visitors: 80000 };
+    expect(verdictSentence(fast, analyse(fast))).toContain("Stop debating and run it.");
+  });
+  it("shows converted rates with two decimals", () => {
+    expect(liftedRate({ baseline: 3, lift: 8 })).toBe("3.24%");
+    expect(liftedRate({ baseline: 4, lift: 15 })).toBe("4.60%");
+    expect(formatRate(12.5)).toBe("12.50%");
+  });
+  it("assumptions explain expected value and the weekly cycle", () => {
+    const titles = assumptions(DEFAULT_INPUTS).map(([title]) => title);
+    expect(titles).toContain("Expected value at a 20% chance of winning");
+    expect(titles).toContain("14-day minimum runtime");
   });
   it("uses hyphens, never long dashes, in the brief", () => {
     const brief = buildBrief(DEFAULT_INPUTS, analyse(DEFAULT_INPUTS), "https://example.test/?x=1");
@@ -260,6 +377,15 @@ describe("shared links", () => {
     expect(
       parseSearch({ visitors: 5, lift: "250", baseline: "abc", confidence: 90, currency: "gbp", horizon: 99, variants: 9, allocation: 1, power: 85 }),
     ).toEqual({ visitors: 100, lift: 100, confidence: 90, currency: "GBP", horizon: 52, variants: 5, allocation: 5 });
+    expect(parseSearch({ chance: 99 })).toEqual({ chance: 90 });
+    expect(parseSearch({ chance: "1" })).toEqual({ chance: 5 });
+  });
+  it("old links without a chance of winning load at 20%", () => {
+    const old = { visitors: 60000, allocation: 50, variants: 3, baseline: 3, lift: 8, value: 85, cost: 5000, horizon: 12, confidence: 95, power: 90, currency: "EUR" };
+    expect({ ...DEFAULT_INPUTS, ...parseSearch(old) }).toMatchObject({ chance: 20, allocation: 50, variants: 3, power: 90 });
+  });
+  it("presets keep the 20% default chance", () => {
+    expect(PRESETS.map((p) => p.inputs.chance)).toEqual([20, 20, 20]);
   });
   it("old links without allocation, variants and power still load with the defaults", () => {
     const old = { visitors: 60000, baseline: 3, lift: 8, value: 85, cost: 5000, horizon: 12, confidence: 95, currency: "USD" };
@@ -267,7 +393,7 @@ describe("shared links", () => {
     expect(inputs).toMatchObject({ visitors: 60000, allocation: 100, variants: 2, power: 80, currency: "USD" });
   });
   it("round-trips every input", () => {
-    const inputs: PlannerInputs = { ...DEFAULT_INPUTS, allocation: 40, variants: 3, power: 90, currency: "GBP" };
+    const inputs: PlannerInputs = { ...DEFAULT_INPUTS, allocation: 40, variants: 3, power: 90, chance: 35, currency: "GBP" };
     const parsed = parseSearch(Object.fromEntries(new URLSearchParams(toQueryString(inputs))));
     expect({ ...DEFAULT_INPUTS, ...parsed }).toEqual(inputs);
   });
@@ -279,7 +405,7 @@ describe("comparison", () => {
     name: id,
     inputs: { ...DEFAULT_INPUTS, ...overrides },
   });
-  it("ranks by net revenue over the horizon per week of runtime, best first", () => {
+  it("ranks by expected net revenue per week of runtime, best first", () => {
     const ranked = rankScenarios([
       scenario("slow", { allocation: 25 }),
       scenario("default", {}),
@@ -287,6 +413,11 @@ describe("comparison", () => {
     ]);
     expect(ranked.map((s) => s.id)).toEqual(["default", "slow", "loser"]);
     expect(ranked.map((s) => s.rank)).toEqual([1, 2, 3]);
+  });
+  it("a likelier, smaller win can outrank a bigger long shot", () => {
+    // Long shot: 10% x 172,800 - 4,000 = 13,280. Safer: 60% x half the value (86,400) - 4,000 = 47,840. Same runtime.
+    const ranked = rankScenarios([scenario("long shot", { chance: 10 }), scenario("safer", { value: 150, chance: 60 })]);
+    expect(ranked.map((s) => s.id)).toEqual(["safer", "long shot"]);
   });
   it("holds at most 6 scenarios", () => {
     let list: SavedScenario[] = [];
