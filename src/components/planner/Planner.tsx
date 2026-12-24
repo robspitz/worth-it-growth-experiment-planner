@@ -260,10 +260,11 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
   }, [initial]);
   const analysis = useMemo(() => analyse(inputs), [inputs]);
   const lever = useMemo(() => leverAdvice(inputs, analysis), [inputs, analysis]);
-  const money = (n: number) => formatMoney(n, inputs.currency);
+  const pendingValue = inputs.valueRequired === true;
+  const money = (n: number) => pendingValue ? "Add value" : formatMoney(n, inputs.currency);
   const symbol = CURRENCY_SYMBOL[inputs.currency];
   const sentence = verdictSentence(inputs, analysis);
-  const verdictKey = VERDICT_KEY[analysis.verdict];
+  const verdictKey = pendingValue ? "pending" : VERDICT_KEY[analysis.verdict];
   const horizon = formatWeeks(inputs.horizon);
   const entering = (inputs.visitors * inputs.allocation) / 100;
   const chance = formatPercent(inputs.chance);
@@ -300,6 +301,7 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
   const [stored, setStored] = useState(false);
   const [compareOpen, setCompareOpen] = useState(false);
   const [assumptionsOpen, setAssumptionsOpen] = useState(false);
+  const [detailOpen, setDetailOpen] = useState<Record<string, boolean>>({});
   const nameId = useId();
   useEffect(() => {
     try {
@@ -321,7 +323,11 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
   const full = scenarios.length >= MAX_SCENARIOS;
 
   const set = <K extends keyof PlannerInputs>(key: K, value: PlannerInputs[K]) =>
-    setInputs((prev) => ({ ...prev, [key]: value }));
+    setInputs((prev) => {
+      const next = { ...prev, [key]: value };
+      if (key === "value") delete next.valueRequired;
+      return next;
+    });
 
   const activePreset = PRESETS.find((p) =>
     (Object.keys(p.inputs) as (keyof typeof p.inputs)[]).every((k) => p.inputs[k] === inputs[k]),
@@ -351,13 +357,15 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
       >
         <span className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-5 py-2.5 sm:px-8">
           <span className="shrink-0 font-display text-2xl uppercase leading-none text-signal sm:text-3xl">
-            {analysis.verdict}
+            {pendingValue ? "Add value" : analysis.verdict}
           </span>
           <span className="min-w-0 text-right font-mono text-xs leading-tight text-muted-foreground">
+            {pendingValue ? "Add your value per conversion to see the verdict" : <>
             {formatDays(analysis.runtimeDays)} to run
             <span className="block sm:inline">
               <span className="hidden sm:inline"> - </span>expected net {money(analysis.expectedNetRevenue)}
             </span>
+            </>}
           </span>
         </span>
       </a>
@@ -389,6 +397,7 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
         {fromGrowthLeak && (
           <p role="status" className="mt-5 text-sm text-muted-foreground">
             Pre-filled from Growth Leak - check the numbers
+            <span className="mt-2 block text-sm">Traffic is weekly here. Monthly traffic is converted using 12 months / 52 weeks. Value is per conversion, not a monthly revenue total.</span>
           </p>
         )}
 
@@ -427,7 +436,7 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
                 <h2 id="verdict-heading" className="font-mono text-[0.7rem] uppercase tracking-widest text-muted-foreground">
                   The verdict
                 </h2>
-                {isExample ? (
+                {isExample && !pendingValue ? (
                   <p
                     data-testid="example-label"
                     className="border border-signal px-2 py-1 font-mono text-[0.7rem] uppercase tracking-widest text-signal"
@@ -440,16 +449,16 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
               <div role="status" aria-live="polite" aria-atomic="true">
                 <div className="mt-5 flex justify-start pl-1">
                   <p
-                    key={analysis.verdict}
+                    key={pendingValue ? "Add value" : analysis.verdict}
                     ref={stampRef}
                     data-testid="verdict"
                     className="-rotate-2 whitespace-nowrap border-[5px] border-signal px-[0.22em] pb-[0.06em] pt-[0.1em] font-display text-[clamp(3rem,18cqw,9.5rem)] uppercase leading-none text-signal outline-2 outline-offset-[5px] outline-signal motion-safe:animate-stamp"
                   >
-                    {analysis.verdict}
+                    {pendingValue ? "Add value" : analysis.verdict}
                   </p>
                 </div>
                 <p data-testid="verdict-sentence" className="mt-9 max-w-2xl text-xl leading-snug sm:text-2xl">
-                  {sentence}
+                  {pendingValue ? "Add your value per conversion to see the verdict" : sentence}
                 </p>
               </div>
               <div className="mt-7 flex flex-wrap gap-3">
@@ -463,10 +472,12 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
                   label="Copy experiment brief"
                   doneLabel="Copied"
                   icon={<ClipboardList className="size-4" aria-hidden />}
+                  disabled={pendingValue}
                   run={() => copyText(brief())}
                 />
                 <ActionButton
                   label="Download brief (.md)"
+                  disabled={pendingValue}
                   doneLabel="Downloaded"
                   icon={<Download className="size-4" aria-hidden />}
                   run={async () => {
@@ -477,10 +488,10 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
                 <ActionButton
                   label={full ? `Comparison full (${MAX_SCENARIOS})` : "Add to comparison"}
                   doneLabel="Added"
-                  disabled={full}
+                  disabled={full || pendingValue}
                   icon={<Plus className="size-4" aria-hidden />}
                   run={() => {
-                    if (full) return false;
+                    if (full || pendingValue) return false;
                     setScenarios((prev) =>
                       addScenario(prev, {
                         id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -505,7 +516,7 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
                   Expected over {horizon}, at {withArticle(chance)} chance of winning
                 </p>
               </div>
-              <dl className="mt-1 grid grid-cols-2 gap-x-8 [&>div:nth-last-child(-n+2)]:border-b-0">
+              {pendingValue ? <p className="py-6 text-lg">Add your value per conversion to see the verdict</p> : <dl className="mt-1 grid grid-cols-2 gap-x-8 [&>div:nth-last-child(-n+2)]:border-b-0">
                 <Stat
                   label="Expected ROI"
                   value={formatMultiple(analysis.expectedRoiMultiple)}
@@ -536,7 +547,7 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
                   secondary={`Expected: ${money(Math.round((analysis.extraRevenuePerWeek * inputs.chance) / 100))}`}
                   note="Extra per week once the winning variant is live on all traffic"
                 />
-              </dl>
+              </dl>}
             </section>
           </div>
 
@@ -661,7 +672,8 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
             />
             <SliderField
               label="Revenue or LTV per conversion"
-              hint="What one extra conversion is worth to you."
+              hint={pendingValue ? "Growth Leak did not supply a value. Enter what one extra conversion is worth, not a monthly revenue total." : "What one extra conversion is worth to you."}
+              missing={pendingValue}
               value={inputs.value}
               limit={LIMITS.value}
               scale="log"
@@ -722,7 +734,7 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
 
           {/* ---------- Detail ---------- */}
           <div className="min-w-0 space-y-14 lg:col-span-7 lg:col-start-6 lg:row-start-3">
-            <section aria-labelledby="lever-heading" className="border border-input px-5 py-5 sm:px-7">
+            {!pendingValue && <section aria-labelledby="lever-heading" className="border border-input px-5 py-5 sm:px-7">
               <h2 id="lever-heading" className="font-mono text-[0.7rem] uppercase tracking-widest text-signal">
                 {lever.title}
               </h2>
@@ -744,6 +756,7 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
               </dl>
             </section>
 
+            }
             <section aria-labelledby="test-heading">
               <SectionHeading
                 id="test-heading"
@@ -781,13 +794,15 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
               </dl>
             </section>
 
-            <section aria-labelledby="lift-heading">
-              <SectionHeading
+            <CollapsibleSection
                 id="lift-heading"
                 index="03"
                 title="If the lift is real"
                 note={`${formatPercent(inputs.lift)} relative lift, winner live on all traffic`}
-              />
+                open={detailOpen["lift-heading"] ?? false}
+                onToggle={() => setDetailOpen((prev) => ({ ...prev, ["lift-heading"]: !prev["lift-heading"] }))}
+              >
+              {pendingValue ? <p className="py-6">Add your value per conversion to see the verdict</p> : <>
               <dl className="grid grid-cols-2 gap-x-8">
                 <Stat
                   label="Extra conversions per week"
@@ -810,15 +825,18 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
                   note={`Gross, before the ${money(inputs.cost)} cost`}
                 />
               </dl>
-            </section>
+              </>}
+            </CollapsibleSection>
 
-            <section aria-labelledby="bar-heading">
-              <SectionHeading
+            <CollapsibleSection
                 id="bar-heading"
                 index="04"
                 title="The bar to clear"
                 note={`Cost ${money(inputs.cost)} - horizon ${horizon}`}
-              />
+                open={detailOpen["bar-heading"] ?? false}
+                onToggle={() => setDetailOpen((prev) => ({ ...prev, ["bar-heading"]: !prev["bar-heading"] }))}
+              >
+              {pendingValue ? <p className="py-6">Add your value per conversion to see the verdict</p> : <>
               <dl className="grid grid-cols-2 gap-x-8">
                 <Stat
                   label="Break-even relative lift"
@@ -856,15 +874,18 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
                   note={`About ${formatWeeks(Math.ceil(analysis.paybackFromStartWeeks))} from today, including the ${formatWeeks(analysis.runtimeWeeks).replace(/s$/, "")} test, if it wins`}
                 />
               </dl>
-            </section>
+              </>}
+            </CollapsibleSection>
 
-            <section aria-labelledby="sensitivity-heading">
-              <SectionHeading
+            <CollapsibleSection
                 id="sensitivity-heading"
                 index="05"
                 title="What if the lift is different"
                 note="Same traffic, baseline, arms and confidence"
-              />
+                open={detailOpen["sensitivity-heading"] ?? false}
+                onToggle={() => setDetailOpen((prev) => ({ ...prev, ["sensitivity-heading"]: !prev["sensitivity-heading"] }))}
+              >
+              {pendingValue ? <p className="py-6">Add your value per conversion to see the verdict</p> : <>
               <table className="mt-2 w-full border-collapse text-left">
                 <caption className="sr-only">
                   Runtime and extra weekly revenue at 2%, 5%, 10% and 20% relative lift, and at your expected lift
@@ -929,7 +950,8 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
                 * Runtimes are floored at {MIN_RUNTIME_DAYS} days. Where the sample fills sooner, the test still runs
                 two full weekly cycles to cover weekday and weekend behaviour.
               </p>
-            </section>
+              </>}
+            </CollapsibleSection>
 
             <div>
               <CollapsibleSection
@@ -1066,12 +1088,12 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
               Built by Rob Spitz | Rob Spitz Labs
             </a>
           </p>
-          <p className="mt-3 max-w-xl">A practical tool for finding and fixing the things stopping your business from growing.</p>
+          <p className="mt-3 max-w-xl">Should you run that test? Do the maths before the sprint.</p>
           <nav aria-label="Rob Spitz Labs tools" className="mt-3 flex flex-wrap gap-x-5 gap-y-2 text-xs">
             <a href="https://growthleak.robspitz.com" className="py-2 underline underline-offset-4 hover:text-signal focus-visible:outline-signal">Growth Leak</a>
             <a href="https://launch.robspitz.com" className="py-2 underline underline-offset-4 hover:text-signal focus-visible:outline-signal">Launch Countdown</a>
           </nav>
-          <p className="mt-2 font-mono text-xs">No tracking. No accounts. Nothing leaves your browser.</p>
+          <p className="mt-2 font-mono text-xs">No accounts. Calculations run in your browser. Saved comparisons stay on this device.</p>
         </footer>
       </div>
     </div>

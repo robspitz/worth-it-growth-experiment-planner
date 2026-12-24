@@ -150,6 +150,10 @@
   --sidebar-ring: var(--signal);
 }
 
+[data-verdict="pending"] {
+  --signal: var(--muted-foreground);
+}
+
 [data-verdict="run"] {
   --signal: var(--run);
 }

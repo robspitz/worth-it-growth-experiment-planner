@@ -1,10 +1,10 @@
-# Worth It - Growth Experiment ROI Planner
+# Worth It? - Growth Experiment ROI Planner
 
-Should you run that experiment? Worth It does the maths before you spend the traffic.
+Should you run that experiment? Worth It? does the maths before you spend the traffic.
 
 **Live demo:** https://worthit.robspitz.com
 
-[![Worth It screenshot](https://worthit.robspitz.com/__l5e/og-image/KRpEHwexcLiidaKkfvmwiIUZ6VmqwR52vdYi58iqW-E/lovp_33mty9vgyw8mc9261kkcdxnyx1/7e4cc669048fa1ded0da6508fd19a174_1798117707037.png)](https://worthit.robspitz.com)
+[![Worth It? screenshot](https://worthit.robspitz.com/__l5e/og-image/KRpEHwexcLiidaKkfvmwiIUZ6VmqwR52vdYi58iqW-E/lovp_33mty9vgyw8mc9261kkcdxnyx1/7e4cc669048fa1ded0da6508fd19a174_1798117707037.png)](https://worthit.robspitz.com)
 
 I have watched marketing budgets get spent because the money was there, not because the numbers worked. This tool is my ROI-first philosophy as a calculator: put in your traffic, conversion rate, value per conversion and the lift you are hoping for, and it tells you whether the test is worth running - and what it would actually pay back.
 
@@ -20,7 +20,7 @@ I have watched marketing budgets get spent because the money was there, not beca
 
 ## Why I built it
 
-After years running growth for fintech and Web3 launches - including budgets up to $1M - the pattern I kept seeing was spend that never converted into users or revenue. I am confident handling big budgets, but I will not spend money just because it is there. Worth It is the tool I wanted in those planning meetings: activate the right channels, distribute budget based on success, and kill the tests that were never going to pay back before they eat a month of traffic.
+After years running growth for fintech and Web3 launches - including budgets up to $1M - the pattern I kept seeing was spend that never converted into users or revenue. I am confident handling big budgets, but I will not spend money just because it is there. Worth It? is the tool I wanted in those planning meetings: activate the right channels, distribute budget based on success, and kill the tests that were never going to pay back before they eat a month of traffic.
 
 Part of Rob Spitz Labs - more at [robspitz.com](https://robspitz.com).
 

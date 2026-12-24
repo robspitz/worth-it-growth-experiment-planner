@@ -45,6 +45,7 @@ interface SliderFieldProps {
   valueText: string;
   /** Extra control shown next to the label, e.g. the currency selector */
   aside?: ReactNode;
+  missing?: boolean;
 }
 
 export function SliderField({
@@ -59,6 +60,7 @@ export function SliderField({
   suffix,
   valueText,
   aside,
+  missing = false,
 }: SliderFieldProps) {
   const id = useId();
   const [draft, setDraft] = useState<string | null>(null);
@@ -105,9 +107,10 @@ export function SliderField({
             autoComplete="off"
             aria-describedby={`${id}-hint`}
             className="w-full min-w-0 bg-transparent text-right outline-hidden"
-            value={draft ?? formatNumber(value, limit.decimals)}
+            placeholder={missing ? "Add value" : undefined}
+            value={draft ?? (missing ? "" : formatNumber(value, limit.decimals))}
             onFocus={(e) => {
-              setDraft(String(value));
+              setDraft(missing ? "" : String(value));
               e.target.select();
             }}
             onChange={(e) => {

@@ -21,6 +21,8 @@ export interface PlannerInputs extends ExperimentInputs {
   currency: Currency;
   experimentName?: string;
   metric?: string;
+  /** An incomplete Growth Leak handoff must not use the example value. */
+  valueRequired?: boolean;
 }
 
 export const DEFAULT_INPUTS: PlannerInputs = {
@@ -56,7 +58,7 @@ export interface Limit {
 }
 
 export const LIMITS: Record<NumericKey, Limit> = {
-  visitors: { min: 100, max: 10_000_000, decimals: 0 },
+  visitors: { min: 1, max: 10_000_000, decimals: 0 },
   allocation: { min: 5, max: 100, decimals: 0 },
   variants: { min: 2, max: 5, decimals: 0 },
   baseline: { min: 0.1, max: 50, decimals: 1 },
@@ -119,6 +121,7 @@ export function parseSearch(search: Record<string, unknown>): Partial<PlannerInp
     const n = typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() !== "" ? Number(raw) : Number.NaN;
     if (Number.isFinite(n)) out[key] = clampTo(LIMITS[key], n);
   }
+  if (search["valueRequired"] === true || search["valueRequired"] === "true") out.valueRequired = true;
   const confidence = Number(search["confidence"]);
   if (confidence === 90 || confidence === 95) out.confidence = confidence satisfies Confidence;
   const power = Number(search["power"]);
@@ -160,7 +163,31 @@ export function parseGrowthLeakFragment(fragment: string, base: PlannerInputs): 
   if (target !== undefined) {
     out.lift = clampTo(LIMITS.lift, (target / (out.baseline ?? base.baseline) - 1) * 100);
   }
-  return Object.keys(out).length ? out : null;
+  const positive = (keys: string[]) => {
+    const rawValue = first(keys);
+    if (!rawValue) return undefined;
+    const n = Number(rawValue.replace(/,/g, ""));
+    return Number.isFinite(n) && n > 0 ? n : undefined;
+  };
+  // An average month is 52/12 weeks, not four weeks.
+  const monthlyTraffic = positive(["monthlyvisitors", "monthlytraffic", "visitorspermonth", "trafficpermonth"]);
+  const weeklyTraffic = positive(["weeklyvisitors", "weeklytraffic", "visitorsperweek", "trafficperweek"]);
+  const traffic = positive(["traffic", "visitors"]);
+  const trafficPeriod = first(["trafficperiod", "trafficunit", "visitorsperiod", "visitorsunit", "period", "unit"])?.toLowerCase();
+  const monthly = trafficPeriod === "monthly" || trafficPeriod === "month" || trafficPeriod === "per month";
+  const weekly = !trafficPeriod || ["weekly", "week", "per week"].includes(trafficPeriod);
+  const visitors = weeklyTraffic ?? (monthlyTraffic !== undefined ? monthlyTraffic * 12 / 52 :
+    traffic !== undefined ? monthly ? traffic * 12 / 52 : weekly ? traffic : undefined : undefined);
+  if (visitors !== undefined) out.visitors = clampTo(LIMITS.visitors, visitors);
+  const perConversion = positive(["revenuepercustomer", "revenue-per-customer", "revenue_per_customer", "valueperconversion", "revenueperconversion", "valuepercustomer", "ltv"]);
+  const revenuePeriod = first(["revenueperiod", "revenueunit", "valueperiod", "valueunit"])?.toLowerCase();
+  // A monthly aggregate is not the value of one additional conversion.
+  const aggregateRevenue = revenuePeriod && !["conversion", "customer", "per conversion", "per customer"].includes(revenuePeriod);
+  const value = perConversion ?? (aggregateRevenue ? undefined : positive(["value", "revenue"]));
+  if (value !== undefined) out.value = clampTo(LIMITS.value, value);
+  if (!Object.keys(out).length) return null;
+  if (value === undefined) out.valueRequired = true;
+  return out;
 }
 
 export function toQueryString(inputs: PlannerInputs): string {
@@ -169,6 +196,7 @@ export function toQueryString(inputs: PlannerInputs): string {
   params.set("confidence", String(inputs.confidence));
   params.set("power", String(inputs.power));
   params.set("currency", inputs.currency);
+  if (inputs.valueRequired) params.set("valueRequired", "true");
   if (inputs.experimentName) params.set("experimentName", inputs.experimentName);
   if (inputs.metric) params.set("metric", inputs.metric);
   return params.toString();
@@ -507,6 +535,9 @@ export function assumptions(inputs: PlannerInputs): readonly (readonly [string, 
 
 /** Markdown brief for Slack, Notion or leadership. */
 export function buildBrief(inputs: PlannerInputs, a: Analysis, link: string): string {
+  if (inputs.valueRequired) return [
+    "# Experiment brief - Worth It?", "", "Add your value per conversion to see the verdict", "", link,
+  ].join("\n");
   const money = (n: number) => formatMoney(n, inputs.currency);
   const horizon = formatWeeks(inputs.horizon);
   const chance = formatPercent(inputs.chance);
