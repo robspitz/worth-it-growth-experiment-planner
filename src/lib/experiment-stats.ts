@@ -27,7 +27,7 @@ export interface ExperimentInputs {
   baseline: number;
   /** Expected relative lift, % */
   lift: number;
-  /** Chance the test wins, % */
+  /** Chance the change works and the test detects it, % */
   chance: number;
   /** Revenue or LTV per conversion */
   value: number;
@@ -201,6 +201,23 @@ export function decideVerdict(args: {
   return { verdict: "RUN IT", reason: "fast-and-pays" };
 }
 
+/** Lowest whole-percent chance in the supported 1-90 range that earns RUN IT.
+ * Infinite when chance alone cannot fix this setup (including the runtime ceiling).
+ */
+export function chanceForRunIt(input: Pick<ExperimentInputs, "lift" | "cost">, grossRevenue: number, runtimeWeeks: number): number {
+  for (let chance = 1; chance <= 90; chance++) {
+    const result = decideVerdict({
+      expectedLift: input.lift,
+      breakEvenLift: 0,
+      runtimeWeeks,
+      expectedNet: expectedNet(chance, grossRevenue, input.cost),
+      cost: input.cost,
+    });
+    if (result.verdict === "RUN IT") return chance;
+  }
+  return Number.POSITIVE_INFINITY;
+}
+
 type RuntimeInputs = Pick<
   ExperimentInputs,
   "visitors" | "allocation" | "variants" | "baseline" | "lift" | "confidence" | "power"
@@ -253,6 +270,8 @@ export interface Levers {
   maxCost: number;
   /** Chance of winning (%) at which expected net is zero */
   breakEvenChance: number;
+  /** Lowest supported whole-percent chance that earns RUN IT, or Infinity */
+  runItChance: number;
   runtimeWeeksAtFullAllocation: number;
   runtimeWeeksWithTwoArms: number;
 }
@@ -369,6 +388,7 @@ export function analyse(input: ExperimentInputs): Analysis {
       liftFor4Weeks: liftForRuntime(input, 4),
       maxCost: expectedGross,
       breakEvenChance: gross > 0 ? (input.cost / gross) * 100 : Number.POSITIVE_INFINITY,
+      runItChance: chanceForRunIt(input, gross, time.weeks),
       runtimeWeeksAtFullAllocation: recommendedRuntime(sampleTotal, input.visitors, 100).weeks,
       runtimeWeeksWithTwoArms: recommendedRuntime(samplePerVariant * 2, input.visitors, input.allocation).weeks,
     },

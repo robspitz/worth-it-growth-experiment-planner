@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   analyse,
   breakEvenLift,
+  chanceForRunIt,
   decideVerdict,
   expectedNet,
   recommendedRuntime,
@@ -269,6 +270,40 @@ describe("decideVerdict", () => {
 });
 
 describe("biggest lever", () => {
+  it("5% chance needs 14% to earn RUN IT at the default 4.5-week runtime, not just break even", () => {
+    const inputs = { ...DEFAULT_INPUTS, chance: 5 };
+    const a = analyse(inputs);
+    expect(a.reason).toBe("slow-thin-payoff");
+    expect(a.levers.runItChance).toBe(14);
+    expect(analyse({ ...inputs, chance: 13 }).verdict).toBe("GO BIGGER");
+    expect(analyse({ ...inputs, chance: 14 }).verdict).toBe("RUN IT");
+    expect(leverAdvice(inputs, a).headline).toContain("a 14% win chance");
+    expect(leverAdvice(inputs, a).items[0]?.label).toBe("Win chance needed for RUN IT");
+    expect(buildBrief(inputs, a, "link")).toContain("14% win chance");
+  });
+  it("a fast test only needs to break even, and uses the smallest supported whole-percent chance", () => {
+    expect(chanceForRunIt(defaults, 172800, 4)).toBe(3);
+    expect(chanceForRunIt(defaults, 400000, 2)).toBe(1);
+    expect(chanceForRunIt(defaults, 4000, 2)).toBe(Number.POSITIVE_INFINITY);
+  });
+  it("chance cannot override the six-week ceiling or unrealistic lift", () => {
+    expect(chanceForRunIt(defaults, 10000000, 6.1)).toBe(Number.POSITIVE_INFINITY);
+    expect(chanceForRunIt({ ...defaults, lift: 51 }, 10000000, 2)).toBe(Number.POSITIVE_INFINITY);
+    const preset = PRESETS[0];
+    if (!preset) throw new Error("missing preset");
+    const a = analyse(preset.inputs);
+    expect(a.expectedRoiMultiple).toBeCloseTo(26.3, 1);
+    expect(a.runtimeWeeks).toBeCloseTo(9.6, 1);
+    expect(a.verdict).toBe("GO BIGGER");
+    expect(a.levers.runItChance).toBe(Number.POSITIVE_INFINITY);
+  });
+  it("negative returns also show whether chance alone can earn RUN IT", () => {
+    const inputs = { ...DEFAULT_INPUTS, chance: 1 };
+    const a = analyse(inputs);
+    expect(a.verdict).toBe("KILL IT");
+    expect(a.levers.runItChance).toBe(14);
+    expect(leverAdvice(inputs, a).items[0]?.value).toBe("14%");
+  });
   it("traffic needed for a 2-week and 4-week runtime", () => {
     // 35,886 total sample: 17,943 a week for 2 weeks, 8,972 a week for 4 weeks
     expect(trafficForRuntime(defaults, 2)).toBe(17943);
@@ -323,6 +358,7 @@ describe("copy only names levers that exist", () => {
     // 2,880 gross if it wins, 20% chance: 576 is the most this test can cost
     expect(advice.headline).toContain("€576");
     expect(advice.items.map((i) => i.label)).toEqual([
+      "Win chance needed for RUN IT",
       "Maximum justifiable cost",
       "Lift needed to break even",
       "Chance of winning needed to break even",
@@ -378,7 +414,9 @@ describe("shared links", () => {
       parseSearch({ visitors: 5, lift: "250", baseline: "abc", confidence: 90, currency: "gbp", horizon: 99, variants: 9, allocation: 1, power: 85 }),
     ).toEqual({ visitors: 100, lift: 100, confidence: 90, currency: "GBP", horizon: 52, variants: 5, allocation: 5 });
     expect(parseSearch({ chance: 99 })).toEqual({ chance: 90 });
-    expect(parseSearch({ chance: "1" })).toEqual({ chance: 5 });
+    expect(parseSearch({ chance: "1" })).toEqual({ chance: 1 });
+    expect(parseSearch({ chance: "2" })).toEqual({ chance: 2 });
+    expect(parseSearch({ chance: "0" })).toEqual({ chance: 1 });
   });
   it("old links without a chance of winning load at 20%", () => {
     const old = { visitors: 60000, allocation: 50, variants: 3, baseline: 3, lift: 8, value: 85, cost: 5000, horizon: 12, confidence: 95, power: 90, currency: "EUR" };

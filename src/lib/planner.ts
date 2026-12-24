@@ -59,7 +59,7 @@ export const LIMITS: Record<NumericKey, Limit> = {
   variants: { min: 2, max: 5, decimals: 0 },
   baseline: { min: 0.1, max: 50, decimals: 1 },
   lift: { min: 1, max: 100, decimals: 1 },
-  chance: { min: 5, max: 90, decimals: 0 },
+  chance: { min: 1, max: 90, decimals: 0 },
   value: { min: 1, max: 100_000, decimals: 0 },
   cost: { min: 100, max: 1_000_000, decimals: 0 },
   horizon: { min: 1, max: 52, decimals: 0 },
@@ -290,6 +290,15 @@ export function leverAdvice(inputs: PlannerInputs, a: Analysis): LeverAdvice {
     value: money(L.maxCost),
     note: `Break-even spend at ${withArticle(lift)} lift and ${withArticle(chance)} chance of winning over ${formatWeeks(inputs.horizon)} - you plan ${money(inputs.cost)}`,
   };
+  const runItChance: LeverItem = {
+    label: "Win chance needed for RUN IT",
+    value: Number.isFinite(L.runItChance) ? formatPercent(L.runItChance) : "Not achievable by chance alone",
+    note: Number.isFinite(L.runItChance)
+      ? `At your current lift, cost and ${formatWeeks(a.runtimeWeeks)} runtime - only use this chance if evidence supports it. It includes the change working and the test detecting it.`
+      : a.runtimeWeeks > 6
+        ? "Runtime must come down to 6 weeks or less first, whatever the payoff."
+        : "No chance within the 1-90% input range makes this setup a RUN IT. Change the lift or cost too.",
+  };
   const free: LeverItem[] = [];
   if (inputs.allocation < 100) {
     free.push({
@@ -354,6 +363,7 @@ export function leverAdvice(inputs: PlannerInputs, a: Analysis): LeverAdvice {
         title: "What would make this a clear yes?",
         headline: `Get the cost under ${money(L.maxCost)}, or find ${withArticle(formatPercent(a.breakEvenLift))} lift. Until one of those is true, the expected return is negative.`,
         items: [
+          runItChance,
           maxCost,
           {
             label: "Lift needed to break even",
@@ -372,11 +382,18 @@ export function leverAdvice(inputs: PlannerInputs, a: Analysis): LeverAdvice {
       };
     case "too-slow":
     case "slow-to-learn":
-    case "slow-thin-payoff":
       return {
         title: "What would make this a clear yes?",
         headline: speedHeadline(4, false),
         items: [...free, traffic(4), traffic(2), liftFor(4), maxCost],
+      };
+    case "slow-thin-payoff":
+      return {
+        title: "What would make this a clear yes?",
+        headline: Number.isFinite(L.runItChance)
+          ? `At ${withArticle(formatPercent(L.runItChance))} win chance, this becomes a RUN IT at your current ${formatWeeks(a.runtimeWeeks)} runtime. Only raise the estimate if evidence supports it - otherwise reduce cost or improve the change. ${speedHeadline(4, false)}`
+          : `Chance alone will not make this a RUN IT within the 1-90% range. Reduce cost or improve the change. ${speedHeadline(4, false)}`,
+        items: [runItChance, ...free, traffic(4), traffic(2), liftFor(4), maxCost],
       };
     case "slow-but-worth-it":
       return {
@@ -409,7 +426,7 @@ export function assumptions(inputs: PlannerInputs): readonly (readonly [string, 
   return [
     [
       `Expected value at ${withArticle(chance)} chance of winning`,
-      `Most tests do not win. The headline money is the win multiplied by ${withArticle(chance)} chance of getting it, minus the cost, which you pay either way. It is the average over many tests like this one - this single test either wins or it does not. A losing test is counted as earning nothing, not as doing damage.`,
+      `Chance means the change works and the test detects it - include missed real wins in your estimate. We do not multiply by power again. Most tests do not win. The headline money is the win multiplied by ${withArticle(chance)} chance of getting it, minus the cost, which you pay either way. It is the average over many tests like this one - this single test either wins or it does not. A losing test is counted as earning nothing, not as doing damage.`,
     ],
     [
       `${MIN_RUNTIME_DAYS}-day minimum runtime`,

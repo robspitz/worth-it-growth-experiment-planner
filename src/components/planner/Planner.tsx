@@ -601,10 +601,10 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
             />
             <SliderField
               label="Chance this test wins"
-              hint="Most tests do not win. Be honest - 10-30% is normal."
+              hint="Chance the change works and the test detects it. Most tests do not win. Be honest - 10-30% is normal."
               value={inputs.chance}
               limit={LIMITS.chance}
-              step={5}
+              step={1}
               suffix="%"
               valueText={chance}
               onChange={(v) => set("chance", v)}
