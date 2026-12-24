@@ -262,7 +262,7 @@ describe("decideVerdict", () => {
     expect(sentence).toContain("4.5 weeks");
     expect(sentence).toContain("20% chance of winning");
     expect(sentence).toContain("7.6x");
-    expect(sentence).toContain("€30,560");
+    expect(sentence).toContain("$30,560");
   });
   it("the three presets land on three different verdicts", () => {
     expect(PRESETS.map((p) => analyse(p.inputs).verdict)).toEqual(["GO BIGGER", "RUN IT", "KILL IT"]);
@@ -372,7 +372,7 @@ describe("copy only names levers that exist", () => {
     expect(defaultBrief).toContain("42.2x (4,220%)");
     expect(defaultBrief).toContain("Expected ROI over 12 weeks: 7.6x (764%)");
     expect(defaultBrief).toContain("Chance this test wins: 20%");
-    expect(defaultBrief).toContain("Expected net revenue over 12 weeks: €30,560");
+    expect(defaultBrief).toContain("Expected net revenue over 12 weeks: $30,560");
   });
   it("never tells anyone to skip the test and launch", () => {
     const scenarios: PlannerInputs[] = [

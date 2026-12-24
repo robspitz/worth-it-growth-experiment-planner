@@ -28,6 +28,7 @@ import {
   formatWeeks,
   leverAdvice,
   liftedRate,
+  parseGrowthLeakFragment,
   toQueryString,
   verdictSentence,
   withArticle,
@@ -249,6 +250,14 @@ interface PlannerProps {
 
 export function Planner({ initial, onInputsChange }: PlannerProps) {
   const [inputs, setInputs] = useState<PlannerInputs>(initial);
+  const [fromGrowthLeak, setFromGrowthLeak] = useState(false);
+  useEffect(() => {
+    const imported = parseGrowthLeakFragment(window.location.hash, initial);
+    if (!imported) return;
+    window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
+    setInputs((prev) => ({ ...prev, ...imported }));
+    setFromGrowthLeak(true);
+  }, [initial]);
   const analysis = useMemo(() => analyse(inputs), [inputs]);
   const lever = useMemo(() => leverAdvice(inputs, analysis), [inputs, analysis]);
   const money = (n: number) => formatMoney(n, inputs.currency);
@@ -377,6 +386,11 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
             </a>
           </p>
         </header>
+        {fromGrowthLeak && (
+          <p role="status" className="mt-5 text-sm text-muted-foreground">
+            Pre-filled from Growth Leak - check the numbers
+          </p>
+        )}
 
         <main className="mt-10 grid gap-x-14 gap-y-10 pb-16 lg:mt-14 lg:grid-cols-12 lg:grid-rows-[auto_auto_1fr]">
           {/* ---------- Presets: first on phones, top left on desktop ---------- */}
@@ -470,7 +484,7 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
                     setScenarios((prev) =>
                       addScenario(prev, {
                         id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-                        name: activePreset?.name ?? `Scenario ${prev.length + 1}`,
+                        name: inputs.experimentName || activePreset?.name || `Scenario ${prev.length + 1}`,
                         inputs,
                       }),
                     );
@@ -545,6 +559,30 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
               </button>
             </div>
             <div className="h-4" />
+            {(fromGrowthLeak || inputs.experimentName || inputs.metric) && (
+              <div className="mb-6 space-y-4">
+                <label className="block text-sm text-muted-foreground">
+                  Experiment name
+                  <input
+                    type="text"
+                    maxLength={200}
+                    value={inputs.experimentName ?? ""}
+                    onChange={(e) => set("experimentName", e.target.value)}
+                    className="mt-2 block w-full border border-input bg-background px-3 py-2 text-foreground focus-visible:outline-signal"
+                  />
+                </label>
+                <label className="block text-sm text-muted-foreground">
+                  Metric
+                  <input
+                    type="text"
+                    maxLength={200}
+                    value={inputs.metric ?? ""}
+                    onChange={(e) => set("metric", e.target.value)}
+                    className="mt-2 block w-full border border-input bg-background px-3 py-2 text-foreground focus-visible:outline-signal"
+                  />
+                </label>
+              </div>
+            )}
 
             <SliderField
               label="Weekly visitors to the page being tested"
@@ -599,6 +637,18 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
               valueText={formatPercent(inputs.lift)}
               onChange={(v) => set("lift", v)}
             />
+            {(fromGrowthLeak || inputs.experimentName || inputs.metric) && (
+              <SliderField
+                label="Target conversion rate"
+                hint="The target becomes the expected relative lift above. Check both before running the test."
+                value={inputs.baseline * (1 + inputs.lift / 100)}
+                limit={{ min: inputs.baseline * 1.01, max: Math.min(100, inputs.baseline * 2), decimals: 2 }}
+                step={0.01}
+                suffix="%"
+                valueText={lifted}
+                onChange={(v) => set("lift", (v / inputs.baseline - 1) * 100)}
+              />
+            )}
             <SliderField
               label="Chance this test wins"
               hint="Chance the change works and the test detects it. Most tests do not win. Be honest - 10-30% is normal."
@@ -1007,17 +1057,20 @@ export function Planner({ initial, onInputsChange }: PlannerProps) {
 
         <footer className="border-t border-border pb-[calc(8rem+env(safe-area-inset-bottom))] pt-8 text-sm text-muted-foreground sm:pb-24">
           <p>
-            Built by{" "}
             <a
               href="https://robspitz.com"
               target="_blank"
               rel="noopener"
               className="font-semibold text-foreground underline decoration-signal decoration-2 underline-offset-4 hover:text-signal focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-signal"
             >
-              Rob Spitz
-            </a>{" "}
-            - growth and marketing leader specialising in product launches and go-to-market.
+              Built by Rob Spitz | Rob Spitz Labs
+            </a>
           </p>
+          <p className="mt-3 max-w-xl">A practical tool for finding and fixing the things stopping your business from growing.</p>
+          <nav aria-label="Rob Spitz Labs tools" className="mt-3 flex flex-wrap gap-x-5 gap-y-2 text-xs">
+            <a href="https://growthleak.robspitz.com" className="py-2 underline underline-offset-4 hover:text-signal focus-visible:outline-signal">Growth Leak</a>
+            <a href="https://launch.robspitz.com" className="py-2 underline underline-offset-4 hover:text-signal focus-visible:outline-signal">Launch Countdown</a>
+          </nav>
           <p className="mt-2 font-mono text-xs">No tracking. No accounts. Nothing leaves your browser.</p>
         </footer>
       </div>

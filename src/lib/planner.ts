@@ -19,6 +19,8 @@ export const VARIANT_COUNTS = [2, 3, 4, 5] as const;
 
 export interface PlannerInputs extends ExperimentInputs {
   currency: Currency;
+  experimentName?: string;
+  metric?: string;
 }
 
 export const DEFAULT_INPUTS: PlannerInputs = {
@@ -33,7 +35,7 @@ export const DEFAULT_INPUTS: PlannerInputs = {
   horizon: 12,
   confidence: 95,
   power: 80,
-  currency: "EUR",
+  currency: "USD",
 };
 
 export type NumericKey =
@@ -126,7 +128,39 @@ export function parseSearch(search: Record<string, unknown>): Partial<PlannerInp
     const match = CURRENCIES.find((c) => c === currency.toUpperCase());
     if (match) out.currency = match;
   }
+  for (const key of ["experimentName", "metric"] as const) {
+    const raw = search[key];
+    if (typeof raw === "string" && raw.trim()) out[key] = raw.trim().slice(0, 200);
+  }
   return out;
+}
+
+/** Growth Leak sends query-style fragments. Invalid fields never overwrite inputs. */
+export function parseGrowthLeakFragment(fragment: string, base: PlannerInputs): Partial<PlannerInputs> | null {
+  const raw = fragment.replace(/^#\??/, "");
+  if (!raw.includes("=") || /%(?![\da-f]{2})/i.test(raw.replace(/%(?=&|$)/g, ""))) return null;
+  const params = new URLSearchParams(raw);
+  const fields = new Map([...params].map(([key, value]) => [key.toLowerCase(), value]));
+  const first = (keys: string[]) => keys.map((key) => fields.get(key)?.trim()).find(Boolean);
+  const rate = (keys: string[]) => {
+    const value = first(keys);
+    if (!value || !/^\d+(?:\.\d+)?\s*%?$/.test(value)) return undefined;
+    const n = Number(value.replace(/\s*%$/, ""));
+    const percent = value.endsWith("%") || n > 1 ? n : n * 100;
+    return percent > 0 && percent <= 100 ? percent : undefined;
+  };
+  const out: Partial<PlannerInputs> = {};
+  const name = first(["name", "experiment", "title"]);
+  const metric = first(["metric"]);
+  if (name) out.experimentName = name.slice(0, 200);
+  if (metric) out.metric = metric.slice(0, 200);
+  const current = rate(["current", "currentrate", "from"]);
+  const target = rate(["target", "targetrate", "to"]);
+  if (current !== undefined) out.baseline = clampTo(LIMITS.baseline, current);
+  if (target !== undefined) {
+    out.lift = clampTo(LIMITS.lift, (target / (out.baseline ?? base.baseline) - 1) * 100);
+  }
+  return Object.keys(out).length ? out : null;
 }
 
 export function toQueryString(inputs: PlannerInputs): string {
@@ -135,6 +169,8 @@ export function toQueryString(inputs: PlannerInputs): string {
   params.set("confidence", String(inputs.confidence));
   params.set("power", String(inputs.power));
   params.set("currency", inputs.currency);
+  if (inputs.experimentName) params.set("experimentName", inputs.experimentName);
+  if (inputs.metric) params.set("metric", inputs.metric);
   return params.toString();
 }
 
@@ -482,6 +518,8 @@ export function buildBrief(inputs: PlannerInputs, a: Analysis, link: string): st
     verdictSentence(inputs, a),
     "",
     "## Hypothesis",
+    ...(inputs.experimentName ? [`- Experiment: ${inputs.experimentName}`] : []),
+    ...(inputs.metric ? [`- Metric: ${inputs.metric}`] : []),
     `- Weekly visitors to the page: ${formatNumber(inputs.visitors)}`,
     `- Traffic entered into the experiment: ${formatPercent(inputs.allocation)}`,
     `- Variants: ${inputs.variants} arms including control, equal split`,
